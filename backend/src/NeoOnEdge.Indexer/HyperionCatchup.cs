@@ -157,7 +157,11 @@ public static class HyperionCatchup
                     long ts  = 0;
                     if (action.TryGetProperty("timestamp", out var tsEl) && tsEl.ValueKind == JsonValueKind.String)
                     {
-                        if (DateTimeOffset.TryParse(tsEl.GetString(), out var dto))
+                        if (DateTimeOffset.TryParse(
+                                tsEl.GetString(),
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                System.Globalization.DateTimeStyles.AssumeUniversal, // Hyperion sends UTC without a zone
+                                out var dto))
                         {
                             ts = dto.ToUnixTimeMilliseconds();
                             if (dto > lastTimestamp)
@@ -172,11 +176,12 @@ public static class HyperionCatchup
                     }
 
                     var data = act.TryGetProperty("data", out var d) ? d : default;
-                    // skipPublish=true: historical actions don't need live Redis events
+                    // Polling is also the live source when SHIP is unavailable, so only old history is kept off the live feed.
+                    var isHistory = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ts > 5 * 60_000;
                     ActionDispatch.Dispatch(
                         act.GetProperty("account").GetString() ?? "",
                         act.GetProperty("name").GetString() ?? "",
-                        data, trx, ord, seq, blk, ts, db, pub, skipPublish: true);
+                        data, trx, ord, seq, blk, ts, db, pub, skipPublish: isHistory);
                     dispatched++;
                 }
 

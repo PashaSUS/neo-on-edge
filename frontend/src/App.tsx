@@ -35,7 +35,7 @@ const qc = new QueryClient({
   defaultOptions: {
     queries: {
       retry: (failureCount, error) =>
-        !(error instanceof ApiError && error.status === 429) && failureCount < 2,
+        !(error instanceof ApiError && error.status < 500) && failureCount < 2,
       staleTime: 20_000,
       refetchOnWindowFocus: false,
     },
@@ -54,9 +54,9 @@ function AppShell() {
           <p className="m-0 text-sm text-zinc-400">A fork of Wax on Edge.</p>
         </div>
         <nav className="flex gap-1 rounded-lg border border-zinc-800 bg-zinc-900 p-1 max-sm:w-full" aria-label="Main navigation">
-          <NavLink to="/swap" className={({ isActive }) => cn('inline-flex h-9 items-center justify-center rounded-md px-4 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white max-sm:flex-1', isActive && 'bg-zinc-800 text-white')}>Swap</NavLink>
-          <NavLink to="/markets" className={({ isActive }) => cn('inline-flex h-9 items-center justify-center rounded-md px-4 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white max-sm:flex-1', isActive && 'bg-zinc-800 text-white')}>Markets</NavLink>
-          <NavLink to="/portfolio" className={({ isActive }) => cn('inline-flex h-9 items-center justify-center rounded-md px-4 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white max-sm:flex-1', isActive && 'bg-zinc-800 text-white')}>Portfolio</NavLink>
+          <NavLink to="/swap" className={({ isActive }) => cn('inline-flex h-9 items-center justify-center rounded-md px-4 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white max-sm:flex-1', isActive && 'bg-zinc-800! text-white!')}>Swap</NavLink>
+          <NavLink to="/markets" className={({ isActive }) => cn('inline-flex h-9 items-center justify-center rounded-md px-4 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white max-sm:flex-1', isActive && 'bg-zinc-800! text-white!')}>Markets</NavLink>
+          <NavLink to="/portfolio" className={({ isActive }) => cn('inline-flex h-9 items-center justify-center rounded-md px-4 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white max-sm:flex-1', isActive && 'bg-zinc-800! text-white!')}>Portfolio</NavLink>
         </nav>
       </header>
 

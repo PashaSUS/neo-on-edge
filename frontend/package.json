@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "lint": "eslint .",
+    "test": "node --test src/lib/*.test.ts",
     "preview": "serve -s dist -l 4173",
     "serve": "serve -s dist -l 4173"
   },

@@ -7,6 +7,18 @@ using SUS.EOS.Sharp.Models;
 namespace SUS.EOS.Sharp.Services;
 
 /// <summary>
+/// The chain evaluated the transaction and refused it. Nothing was executed.
+/// </summary>
+public sealed class AntelopeTransactionException(long code, string message) : Exception(message)
+{
+    /// <summary>nodeos error code, for example 3050003 for a failed contract assertion</summary>
+    public long Code { get; } = code;
+
+    /// <summary>The identical transaction was already accepted, typically after a push whose response was lost</summary>
+    public bool IsDuplicate => Code == 3040008;
+}
+
+/// <summary>
 /// Generic Antelope blockchain client interface
 /// Supports any EOSIO/Antelope-based blockchain
 /// </summary>
@@ -35,6 +47,15 @@ public interface IAntelopeBlockchainClient : IDisposable
     /// </summary>
     Task<TransactionResult> PushTransactionAsync(
         object signedTransaction,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>
+    /// Executes a transaction on a node without broadcasting it. Throws <see cref="AntelopeTransactionException"/>
+    /// when the chain would refuse it.
+    /// </summary>
+    Task ComputeTransactionAsync(
+        object transaction,
         CancellationToken cancellationToken = default
     );
 
@@ -188,6 +209,11 @@ public sealed class AntelopeHttpClient : IAntelopeBlockchainClient
     private static bool SupportsFailover(HttpStatusCode statusCode)
         => statusCode is HttpStatusCode.NotFound
             or HttpStatusCode.MethodNotAllowed
+            or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.TooManyRequests
+            or HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout
             or HttpStatusCode.NotImplemented;
 
     private async Task<HttpResponseMessage> PostWithFailoverAsync(
@@ -369,26 +395,92 @@ public sealed class AntelopeHttpClient : IAntelopeBlockchainClient
 
         if (!response.IsSuccessStatusCode)
         {
-            var errorInfo = "";
-            try
-            {
-                var errorObj = JsonSerializer.Deserialize<JsonElement>(responseContent);
-                if (errorObj.TryGetProperty("error", out var error))
-                {
-                    errorInfo = error.ToString();
-                }
-            }
-            catch
-            {
-                errorInfo = responseContent;
-            }
-
-            throw new InvalidOperationException($"Transaction failed: {errorInfo}");
+            ThrowIfRejected(responseContent);
+            throw new HttpRequestException(
+                $"HTTP {(int)response.StatusCode} from {_endpoint}: {(responseContent.Length > 300 ? responseContent[..300] : responseContent)}");
         }
 
         var result = JsonSerializer.Deserialize<TransactionResult>(responseContent, _jsonOptions);
         return result
             ?? throw new InvalidOperationException("Failed to deserialize transaction result");
+    }
+
+    /// <summary>
+    /// Executes a transaction on a node without broadcasting it
+    /// </summary>
+    public async Task ComputeTransactionAsync(
+        object transaction,
+        CancellationToken cancellationToken = default
+    )
+    {
+        using var response = await PostWithFailoverAsync(
+            "/v1/chain/compute_transaction",
+            () => new StringContent(
+                JsonSerializer.Serialize(new { transaction }, _jsonOptions),
+                System.Text.Encoding.UTF8,
+                "application/json"),
+            cancellationToken
+        );
+
+        var content = await response.Content.ReadAsStringAsync(cancellationToken);
+        ThrowIfRejected(content);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"HTTP {(int)response.StatusCode} from {_endpoint} for compute_transaction");
+    }
+
+    /// <summary>
+    /// nodeos reports a refused transaction either as an HTTP error with an "error" object (push) or as a
+    /// successful response whose trace has an "except" object (compute).
+    /// </summary>
+    internal static void ThrowIfRejected(string content)
+    {
+        JsonElement root;
+        try
+        {
+            root = JsonSerializer.Deserialize<JsonElement>(content);
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+
+        if (root.ValueKind != JsonValueKind.Object)
+            return;
+
+        if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object &&
+            error.TryGetProperty("code", out var code) && code.TryGetInt64(out var number) && number >= 3_000_000)
+        {
+            var details = error.TryGetProperty("details", out var list) && list.ValueKind == JsonValueKind.Array
+                ? string.Join("; ", list.EnumerateArray()
+                    .Select(x => x.TryGetProperty("message", out var m) ? m.GetString() : null)
+                    .Where(x => !string.IsNullOrWhiteSpace(x))
+                    .Take(3))
+                : "";
+            var what = error.TryGetProperty("what", out var w) ? w.GetString() : null;
+            throw new AntelopeTransactionException(number, details.Length > 0 ? details : what ?? "Transaction refused");
+        }
+
+        if (root.TryGetProperty("processed", out var processed) && processed.ValueKind == JsonValueKind.Object &&
+            processed.TryGetProperty("except", out var except) && except.ValueKind == JsonValueKind.Object)
+        {
+            var message = except.TryGetProperty("message", out var m) ? m.GetString() : null;
+            if (except.TryGetProperty("stack", out var stack) && stack.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var frame in stack.EnumerateArray())
+                {
+                    if (frame.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object &&
+                        data.TryGetProperty("s", out var text))
+                    {
+                        message = $"{message}: {text.GetString()}";
+                        break;
+                    }
+                }
+            }
+
+            throw new AntelopeTransactionException(
+                except.TryGetProperty("code", out var c) && c.TryGetInt64(out var n) ? n : 0,
+                message ?? "Transaction refused");
+        }
     }
 
     /// <summary>

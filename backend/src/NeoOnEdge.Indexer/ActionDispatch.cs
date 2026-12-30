@@ -99,7 +99,7 @@ public static class ActionDispatch
         {
             pub.Publish(
                 RedisChannel.Literal($"trades:a2:{row.PairId}"),
-                System.Text.Json.JsonSerializer.Serialize(row));
+                SerializeTrade(row.TrxId, row.Src, row.PairId, row.Maker, row.AmountIn, row.AmountOut, row.CodeIn, row.CodeOut, row.UpdatedAtTime));
             PublishTokenUpdate(pub, row.CodeIn, "", row.PrecisionIn);
             PublishTokenUpdate(pub, row.CodeOut, "", row.PrecisionOut);
         }
@@ -161,7 +161,7 @@ public static class ActionDispatch
         {
             pub.Publish(
                 RedisChannel.Literal($"trades:ad:{row.MarketId}"),
-                System.Text.Json.JsonSerializer.Serialize(row));
+                SerializeTrade(row.TrxId, row.Src, row.MarketId.ToString(), $"{row.Asker}/{row.Bidder}", row.AmountAsk, row.AmountBid, row.CodeAsk, row.CodeBid, row.UpdatedAtTime));
             PublishTokenUpdate(pub, row.MarketCodeBaseToken, row.MarketContractBaseToken, row.PrecisionAsk);
             PublishTokenUpdate(pub, row.MarketCodeQuoteToken, row.MarketContractQuoteToken, row.PrecisionBid);
         }
@@ -319,11 +319,16 @@ public static class ActionDispatch
         {
             pub.Publish(
                 RedisChannel.Literal($"trades:{src}:{row.PairId}"),
-                System.Text.Json.JsonSerializer.Serialize(row));
+                SerializeTrade(row.TrxId, row.Src, row.PairId, row.Maker, row.AmountIn, row.AmountOut, row.CodeIn, row.CodeOut, row.UpdatedAtTime));
             PublishTokenUpdate(pub, row.CodeIn, "", row.PrecisionIn);
             PublishTokenUpdate(pub, row.CodeOut, "", row.PrecisionOut);
         }
     }
+
+    /// <summary>Live trades use the same fields and casing as GET /api/trades.</summary>
+    private static string SerializeTrade(
+        string trxId, string src, string pairId, string maker, decimal amountIn, decimal amountOut, string codeIn, string codeOut, long updatedAtTime)
+        => JsonSerializer.Serialize(new { trxId, src, pairId, maker, amountIn, amountOut, codeIn, codeOut, updatedAtTime });
 
     private static bool IsTrackedDuplicate<TEntity>(
         IEnumerable<TEntity> tracked,

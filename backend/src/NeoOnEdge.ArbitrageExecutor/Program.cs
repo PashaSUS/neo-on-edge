@@ -186,17 +186,57 @@ app.MapPost("/transfer", async (
             actionData,
             TimeSpan.FromSeconds(60),
             permission);
+        var envelope = new
+        {
+            signatures = signed.Signatures,
+            compression = 0,
+            packed_context_free_data = "",
+            packed_trx = signed.PackedTransaction
+        };
+
+        // Run the exact transaction on a node first: a trade that is no longer possible stops here, unbroadcast.
+        stage = "dry_run";
+        try
+        {
+            await client.ComputeTransactionAsync(envelope, ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException)
+        {
+            app.Logger.LogWarning("Dry run is unavailable, pushing without it: {Error}", ex.Message);
+        }
+
         stage = "push_transaction";
-        var result = await PushTransferAsync(client, signed, rpcEndpointSummary, ct);
+        string transactionId;
+        try
+        {
+            transactionId = (await client.PushTransactionAsync(envelope, ct)).TransactionId;
+        }
+        catch (AntelopeTransactionException ex) when (ex.IsDuplicate)
+        {
+            // A previous endpoint accepted it but its answer was lost, so this is a success.
+            transactionId = Convert.ToHexStringLower(SHA256.HashData(Convert.FromHexString(signed.PackedTransaction)));
+        }
 
         return Results.Ok(new TransferResponse(
-            result.TransactionId,
+            transactionId,
             null,
             "submitted",
             DescribeRpcEndpoint(client, rpcEndpointSummary)));
     }
+    catch (AntelopeTransactionException ex)
+    {
+        // The chain said no. That is an ordinary outcome for an arbitrage trade, not a fault of this service.
+        app.Logger.LogInformation(
+            "Chain refused {Quantity} to {Recipient} at {Stage} ({Code}): {Reason}",
+            transfer.Quantity, transfer.To, stage, ex.Code, ex.Message);
+        return Results.Json(
+            new TransferResponse(null, Truncate(ex.Message), stage, DescribeRpcEndpoint(client, rpcEndpointSummary)),
+            statusCode: 422);
+    }
     catch (Exception ex)
     {
+        // serialize_and_sign can only fail because of a bug or a bad key; everything else is the RPC node.
+        var statusCode = stage == "serialize_and_sign" ? 500 : 503;
         app.Logger.LogError(
             ex,
             "Arbitrage transfer failed for {Quantity} from {Account} via {TokenContract} to {Recipient}",
@@ -210,7 +250,7 @@ app.MapPost("/transfer", async (
                 $"Executor transfer failed for {transfer.Quantity} from {account} via {transfer.TokenContract} to {transfer.To}: {Truncate(ex.Message)}",
                 stage,
                 DescribeRpcEndpoint(client, rpcEndpointSummary)),
-            statusCode: 500);
+            statusCode: statusCode);
     }
 });
 
@@ -218,13 +258,13 @@ app.Run();
 
 static string[] GetRpcEndpoints()
 {
-    var configured = GetRequiredSetting("WAX_RPC_ENDPOINTS", required: false)
-        ?? GetRequiredSetting("WAX_RPC_ENDPOINT", required: false)
-        ?? "https://wax.greymass.com";
+    const string PublicFallbacks = "https://api.waxsweden.org,https://wax.api.eosnation.io,https://wax.eosphere.io";
+    var configured = string.Join(',',
+        GetRequiredSetting("WAX_RPC_ENDPOINT", required: false) ?? "https://wax.greymass.com",
+        GetRequiredSetting("WAX_RPC_ENDPOINTS", required: false) ?? PublicFallbacks);
 
     return configured
         .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-        .Where(endpoint => !string.IsNullOrWhiteSpace(endpoint))
         .Distinct(StringComparer.OrdinalIgnoreCase)
         .ToArray();
 }
@@ -234,7 +274,8 @@ static string? GetRequiredSetting(string name, bool required)
     var value = Environment.GetEnvironmentVariable(name)?.Trim();
     if (required && string.IsNullOrWhiteSpace(value))
         throw new InvalidOperationException($"{name} is required.");
-    return value;
+    // docker compose passes an unset variable as an empty string; callers must see that as "not set".
+    return string.IsNullOrWhiteSpace(value) ? null : value;
 }
 
 static string ReadPrivateKey()
@@ -263,7 +304,7 @@ static bool IsAccountName(string? value)
 static bool IsPositiveQuantity(string? value)
 {
     if (string.IsNullOrWhiteSpace(value) ||
-        !Regex.IsMatch(value, @"^(0|[1-9]\d*)(\.\d{1,18})? [A-Z1-5]{1,12}$", RegexOptions.CultureInvariant))
+        !Regex.IsMatch(value, @"^(0|[1-9]\d*)(\.\d{1,18})? [A-Z]{1,7}$", RegexOptions.CultureInvariant))
         return false;
 
     var amount = value.Split(' ', 2)[0];
@@ -316,32 +357,6 @@ static async Task<SignedTransactionResult> BuildTransferAsync(
     {
         throw new InvalidOperationException(
             $"Local transfer serialization failed for {tokenContract}::transfer: {ex.Message}",
-            ex);
-    }
-}
-
-static async Task<TransactionResult> PushTransferAsync(
-    IAntelopeBlockchainClient client,
-    SignedTransactionResult signed,
-    string rpcEndpointSummary,
-    CancellationToken ct)
-{
-    try
-    {
-        return await client.PushTransactionAsync(
-            new
-            {
-                signatures = signed.Signatures,
-                compression = 0,
-                packed_context_free_data = "",
-                packed_trx = signed.PackedTransaction
-            },
-            ct);
-    }
-    catch (Exception ex)
-    {
-        throw new InvalidOperationException(
-            $"WAX RPC push_transaction failed at {DescribeRpcEndpoint(client, rpcEndpointSummary)}: {ex.Message}",
             ex);
     }
 }

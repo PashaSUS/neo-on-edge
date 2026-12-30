@@ -35,6 +35,7 @@ public sealed class StatsWorker : BackgroundService
         while (!ct.IsCancellationRequested)
         {
             try { await ComputeStats(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             catch (Exception ex) { _log.LogError(ex, "StatsWorker error"); }
             await Task.Delay(TimeSpan.FromMinutes(1), ct);
         }
@@ -47,44 +48,11 @@ public sealed class StatsWorker : BackgroundService
 
         long since = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
 
-        var amm = await db.SwapOrders.AsNoTracking()
-            .Where(x => x.UpdatedAtTime >= since)
-            .GroupBy(x => new { x.Src, x.PairId, x.CodeIn, x.CodeOut })
-            .Select(g => new PairStat(
-                g.Key.Src,
-                g.Key.PairId,
-                g.Key.CodeIn,
-                g.Key.CodeOut,
-                g.Sum(x => x.AmountIn),
-                g.Sum(x => x.AmountOut),
-                g.Count(),
-                g.Max(x => x.UpdatedAtTime)))
-            .ToListAsync(ct);
-
-        var v3 = await db.SwapV3Orders.AsNoTracking()
-            .Where(x => x.UpdatedAtTime >= since)
-            .GroupBy(x => new { x.Src, x.PairId, x.CodeIn, x.CodeOut })
-            .Select(g => new PairStat(
-                g.Key.Src,
-                g.Key.PairId,
-                g.Key.CodeIn,
-                g.Key.CodeOut,
-                g.Sum(x => x.AmountIn),
-                g.Sum(x => x.AmountOut),
-                g.Count(),
-                g.Max(x => x.UpdatedAtTime)))
-            .ToListAsync(ct);
-
-        foreach (var row in amm.Concat(v3))
+        foreach (var row in await db.GetMarketSummariesAsync(since, null, null, ct))
         {
-            var json = JsonSerializer.Serialize(row);
-            var key  = $"stats:{row.Src}:{row.PairId}";
-            await _cache.StringSetAsync(key, json, TimeSpan.FromMinutes(5));
+            var json = JsonSerializer.Serialize(row, JsonSerializerOptions.Web);
+            await _cache.StringSetAsync($"stats:v2:{row.Src}:{row.PairId}", json, TimeSpan.FromMinutes(5));
             _pub.Publish(RedisChannel.Literal($"stats_update:{row.Src}:{row.PairId}"), json);
         }
     }
-
-    private record PairStat(
-        string Src, string PairId, string CodeIn, string CodeOut,
-        decimal VolumeA, decimal VolumeB, long TradeCount, long LastTrade);
 }

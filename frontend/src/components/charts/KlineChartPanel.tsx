@@ -44,16 +44,17 @@ export function KlineChartPanel({
   const chartRef = useRef<HTMLDivElement>(null)
   const chartApiRef = useRef<IChartApi | null>(null)
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
+  const lastTimeRef = useRef(0)
+  const fittedRef = useRef('')
   const [duration, setDuration] = useState(initialDuration)
-  const [source, setSource] = useState<ChartSource>(defaultSource)
+  const [preferred, setSource] = useState<ChartSource>(defaultSource)
   const canUseAlcor = tokenA.length > 0 && tokenB.length > 0
   const canUseNeo = Boolean(neo?.src && neo?.pairId)
+  // Fall back to the other source while the chosen one has nothing to show.
+  const source: ChartSource = preferred === 'alcor' ? (canUseAlcor || !canUseNeo ? 'alcor' : 'neo') : (canUseNeo || !canUseAlcor ? 'neo' : 'alcor')
   const queryEnabled = source === 'alcor' ? canUseAlcor : canUseNeo
 
-  useEffect(() => {
-    if (source === 'alcor' && !canUseAlcor) setSource(canUseNeo ? 'neo' : defaultSource)
-    if (source === 'neo' && !canUseNeo) setSource(canUseAlcor ? 'alcor' : defaultSource)
-  }, [canUseAlcor, canUseNeo, defaultSource, source])
+  const chartKey = [source, neo?.src, neo?.pairId, duration, tokenA, tokenB].join('|')
 
   useEffect(() => {
     if (!chartRef.current) return
@@ -85,6 +86,7 @@ export function KlineChartPanel({
     return () => {
       observer.disconnect()
       chart.remove()
+      fittedRef.current = ''
       chartApiRef.current = null
       seriesRef.current = null
     }
@@ -120,9 +122,17 @@ export function KlineChartPanel({
         close: Number(bar.close),
       }))
 
+    // The library shows two decimals unless told otherwise, which turns most WAX token prices into 0.00.
+    const reference = mapped[mapped.length - 1]?.close ?? 1
+    const precision = Math.min(12, Math.max(2, 4 - Math.floor(Math.log10(reference > 0 ? reference : 1))))
+    seriesRef.current.applyOptions({ priceFormat: { type: 'price', precision, minMove: 10 ** -precision } })
     seriesRef.current.setData(mapped)
-    if (mapped.length > 0) chartApiRef.current?.timeScale().fitContent()
-  }, [bars])
+    lastTimeRef.current = Number(mapped[mapped.length - 1]?.time ?? 0)
+    if (mapped.length > 0 && fittedRef.current !== chartKey) {
+      chartApiRef.current?.timeScale().fitContent()
+      fittedRef.current = chartKey
+    }
+  }, [bars, chartKey])
 
   useSignalR(
     'SubscribeKlines',
@@ -130,9 +140,12 @@ export function KlineChartPanel({
     'kline',
     [neo?.src ?? '', neo?.pairId ?? '', duration],
     (raw: KlineBar) => {
-      if (source !== 'neo') return
+      const time = Math.floor(raw.bucketTs / 1000)
+      const isCurrent = raw.src === neo?.src && raw.pairId === neo?.pairId && raw.duration === duration
+      if (source !== 'neo' || !isCurrent || time < lastTimeRef.current) return
+      lastTimeRef.current = time
       seriesRef.current?.update({
-        time: Math.floor(raw.bucketTs / 1000) as CandlestickData['time'],
+        time: time as CandlestickData['time'],
         open: Number(raw.open),
         high: Number(raw.high),
         low: Number(raw.low),
@@ -149,7 +162,7 @@ export function KlineChartPanel({
           {DURATIONS.map(item => (
             <button
               key={item}
-              className={cn('h-8 min-w-11 rounded-md px-3 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white', duration === item && 'bg-zinc-800 text-white')}
+              className={cn('h-8 min-w-11 rounded-md px-3 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white', duration === item && 'bg-zinc-800! text-white!')}
               type="button"
               onClick={() => setDuration(item)}
             >
@@ -161,7 +174,7 @@ export function KlineChartPanel({
         <div className="flex items-center gap-2">
           <div className="flex w-max max-w-full gap-1 overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-900 p-1">
             <button
-              className={cn('h-8 rounded-md px-3 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-40', source === 'neo' && 'bg-zinc-800 text-white')}
+              className={cn('h-8 rounded-md px-3 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-40', source === 'neo' && 'bg-zinc-800! text-white!')}
               type="button"
               onClick={() => setSource('neo')}
               disabled={!canUseNeo}
@@ -169,7 +182,7 @@ export function KlineChartPanel({
               NeoOnEdge
             </button>
             <button
-              className={cn('h-8 rounded-md px-3 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-40', source === 'alcor' && 'bg-zinc-800 text-white')}
+              className={cn('h-8 rounded-md px-3 text-sm font-bold text-zinc-400 hover:bg-zinc-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-40', source === 'alcor' && 'bg-zinc-800! text-white!')}
               type="button"
               onClick={() => setSource('alcor')}
               disabled={!canUseAlcor}

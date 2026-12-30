@@ -49,13 +49,13 @@ function searchMatchRank(token: Token, needle: string) {
 }
 
 function compareSearchResults(a: Token, b: Token, needle: string) {
-  const aOwnedRank = tokenOwnedRank(a)
-  const bOwnedRank = tokenOwnedRank(b)
-  if (aOwnedRank !== bOwnedRank) return bOwnedRank - aOwnedRank
-
   const aMatchRank = searchMatchRank(a, needle)
   const bMatchRank = searchMatchRank(b, needle)
   if (aMatchRank !== bMatchRank) return bMatchRank - aMatchRank
+
+  const aOwnedRank = tokenOwnedRank(a)
+  const bOwnedRank = tokenOwnedRank(b)
+  if (aOwnedRank !== bOwnedRank) return bOwnedRank - aOwnedRank
 
   const aOwned = a.isOwned ? 1 : 0
   const bOwned = b.isOwned ? 1 : 0

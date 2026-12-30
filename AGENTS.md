@@ -16,6 +16,7 @@
 
 ```powershell
 dotnet build backend\NeoOnEdge.slnx
+dotnet test backend\NeoOnEdge.slnx
 npm --prefix frontend run build
 docker compose config --quiet
 docker compose build arbitrage-executor
@@ -28,6 +29,7 @@ Use `Get-ChildItem` and `Select-String` for file discovery. Do not assume `rg` i
 - API token identity is `symbol-contract`.
 - `route_excluded_tokens` is the durable deny-list for unsafe fee-on-transfer tokens.
 - Existing deployments use `EnsureCreated`, so additive schema changes require idempotent startup SQL.
-- Live Alcor paths are accepted as `swap.neo` candidates only when the response is one sequential 100% route with complete pool details.
+- Routes come from live on-chain pool tables and every quote is checked with `compute_transaction`; do not route from indexed trade averages.
+- `NEO_ROUTE_FEE_BPS` must match the fee stored in the deployed `swap.neo` contract.
 - The API never receives the arbitrage private key. Only the executor process receives it.
-- Automatic buy and sell legs are separate transactions and are not atomic.
+- An automatic round trip is one transfer to `swap.neo` with a minimum return above its input, so it is atomic.

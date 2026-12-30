@@ -6,20 +6,22 @@
 2. `ActionDispatch` normalizes DEX events into PostgreSQL.
 3. Workers derive candles and market statistics.
 4. The API exposes catalog, balance, market, trade, and route endpoints.
-5. The frontend compares direct Alcor quotes with NeoOnEdge routes.
+5. The frontend compares direct Alcor quotes with NeoOnEdge and split routes.
 6. Swaps execute by transferring the input token to `swap.alcor` or `swap.neo` with a route memo.
 
 ## Routing
 
-`NeoRouteQuoteService` searches recent constant-product AMM snapshots and Alcor order-book fills. It also asks Alcor for a live route for the exact request.
+`ChainPoolSource` keeps every Alcor, Defibox, Taco and NeftyBlocks pool in memory, read directly from the contracts' tables and refreshed every `CHAIN_POOL_REFRESH_SECONDS`. Pools a quote is about to use are read again first.
 
-Historical Alcor V2/V3 trade averages are not executable quotes and are excluded from the NeoOnEdge graph. Concentrated-liquidity output depends on the current tick/liquidity ranges and the pool-specific fee.
+`RouteSearch` finds the best paths over those pools and `RouteSplitter` divides larger amounts over up to four paths that share no pool. Constant-product pools use the exchange's own formula; Alcor pools are walked tick by tick.
 
-A live Alcor route is converted to a `poolId@a2` step only when it contains one pool that `swap.neo` can reproduce exactly. Its contract minimum is capped by Alcor's returned `minReceived`. Multi-pool Alcor routes remain available through the direct Alcor route, which submits Alcor's original combined memo to `swap.alcor`.
+`RouteVerifier` runs each candidate on a node with `compute_transaction`, so a returned quote is what the contracts would pay at that moment. This also exposes transfer taxes and broken tokens; the failing pool, token or route is then avoided for a while. When no node can simulate, the quote is returned with `verified: false`.
+
+Two Taco pools for the same pair cannot be told apart in a memo, so such pairs are left out.
 
 ## Token Exclusions
 
-`route_excluded_tokens` stores contract/symbol pairs that must not pass through `swap.neo`. Exact matches are removed from the token catalog. The route graph also conservatively removes matching symbols because older indexed AMM rows do not include token contracts.
+`route_excluded_tokens` stores contract/symbol pairs that must not pass through `swap.neo`. They are removed from the token catalog and the route search by exact contract and symbol.
 
 ## Signing Boundary
 

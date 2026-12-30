@@ -50,11 +50,20 @@ public sealed class TokensController(
         var catalogById = catalog.ToDictionary(t => t.Id, StringComparer.OrdinalIgnoreCase);
 
         using var http = httpFactory.CreateClient("wax-light-api");
-        using var response = await http.GetAsync($"/api/balances/wax/{account}", ct);
-        response.EnsureSuccessStatusCode();
+        JsonDocument doc;
+        try
+        {
+            using var response = await http.GetAsync($"/api/balances/wax/{Uri.EscapeDataString(account)}", ct);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException || (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return StatusCode(502, new { message = "The WAX balance service is not answering right now." });
+        }
 
-        await using var stream = await response.Content.ReadAsStreamAsync(ct);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        using var ownedDocument = doc;
 
         var owned = new Dictionary<string, OwnedTokenResult>(StringComparer.OrdinalIgnoreCase);
 

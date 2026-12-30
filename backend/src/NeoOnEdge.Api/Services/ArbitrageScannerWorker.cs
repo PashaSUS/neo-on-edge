@@ -3,51 +3,49 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Options;
+using NeoOnEdge.Api.Services.Routing;
 using NeoOnEdge.Core.Configuration;
 using NeoOnEdge.Core.Data;
 using StackExchange.Redis;
 
 namespace NeoOnEdge.Api.Services;
 
+/// <summary>
+/// Looks for WAX → … → WAX round trips. Every round trip is a single swap.neo transfer whose minimum return is the
+/// input plus the required profit, so the chain either completes it at a profit or reverts it completely.
+/// </summary>
 public sealed class ArbitrageScannerWorker(
     ILogger<ArbitrageScannerWorker> log,
     IServiceScopeFactory scopes,
     IOptions<AppSettings> settings,
     IConnectionMultiplexer redis,
     IHttpClientFactory httpFactory,
+    RouteEngine engine,
     ArbitrageExecutionService execution,
     ArbitrageScannerState state) : BackgroundService
 {
-    private const int WaxPrecision = 8;
-    private const int MaxArbitrageHops = 3;
-    private const int MaxSplitLegs = 3;
-    private const decimal MaxReasonableDryRunProfitPercent = 25m;
-    private const decimal MinSplitImprovementPercent = 0.05m;
+    private const string WaxId = "wax-eosio.token";
+    private const int SearchRounds = 8;
+    private const int CandidatesPerRound = 25;
+    private static readonly TimeSpan SearchBudget = TimeSpan.FromSeconds(40);
+    private const int ComparisonsPerScan = 20;
+    private const decimal ComparisonWax = 100m;
 
-    private readonly IDatabase _cache = redis.GetDatabase();
+    private readonly IDatabase cache = redis.GetDatabase();
+    private int comparisonOffset;
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         var cfg = settings.Value;
         var intervalSeconds = Math.Clamp(cfg.ArbitrageScanIntervalSeconds, 60, 86_400);
-        state.MarkConfigured(
-            cfg.ArbitrageScannerEnabled,
-            !string.IsNullOrWhiteSpace(cfg.ArbitrageDiscordWebhookUrl),
-            cfg.ArbitrageExecutionEnabled,
-            execution.IsConfigured,
-            intervalSeconds);
+        var discord = !string.IsNullOrWhiteSpace(cfg.ArbitrageDiscordWebhookUrl);
+        state.MarkConfigured(cfg.ArbitrageScannerEnabled, discord, cfg.ArbitrageExecutionEnabled, execution.IsConfigured, intervalSeconds);
 
         if (!cfg.ArbitrageScannerEnabled)
         {
             log.LogInformation("Arbitrage scanner is disabled");
             state.MarkSkipped("Scanner is disabled by configuration.");
             return;
-        }
-
-        if (string.IsNullOrWhiteSpace(cfg.ArbitrageDiscordWebhookUrl) &&
-            !cfg.ArbitrageExecutionEnabled)
-        {
-            log.LogWarning("Arbitrage scanner is enabled without Discord alerts or automatic execution; scans will still run and only write logs/status");
         }
 
         if (cfg.ArbitrageExecutionEnabled && !execution.IsConfigured)
@@ -57,1248 +55,294 @@ public sealed class ArbitrageScannerWorker(
             return;
         }
 
+        log.LogInformation(
+            "Arbitrage scanner starting: every {IntervalSeconds}s, discord={Discord}, execution={Execution}, maxExecutionWax={MaxExecutionWax}",
+            intervalSeconds, discord, cfg.ArbitrageExecutionEnabled, cfg.ArbitrageMaxExecutionWax);
         if (cfg.ArbitrageExecutionEnabled)
+            state.MarkExecutorPreflight(await execution.GetExecutorPreflightAsync(forceRefresh: true, ct));
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSeconds));
+        do
         {
-            var preflight = await execution.GetExecutorPreflightAsync(forceRefresh: true, ct);
-            state.MarkExecutorPreflight(preflight);
-            if (!preflight.Ready)
+            try
             {
-                log.LogError(
-                    "Automatic execution preflight failed at {Stage}: {Error}. Quote scanning will continue without submitting trades until preflight succeeds.",
-                    preflight.Stage,
-                    preflight.Error);
+                await RunScanAsync(cfg, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                state.MarkScanFailed(ex);
+                log.LogError(ex, "Arbitrage scan failed");
+            }
+        } while (await timer.WaitForNextTickAsync(ct));
+    }
+
+    private async Task RunScanAsync(AppSettings cfg, CancellationToken ct)
+    {
+        await engine.WaitUntilReadyAsync(ct);
+        var wax = engine.FindToken(WaxId) ?? throw new InvalidOperationException("No WAX pool was found on the chain.");
+        state.MarkScanStarted();
+
+        var stats = new ScanStats();
+        var executing = cfg.ArbitrageExecutionEnabled && execution.IsConfigured;
+        var maxWax = Math.Max(0.00000001m, executing ? Math.Min(cfg.ArbitrageMaxInputWax, cfg.ArbitrageMaxExecutionWax) : cfg.ArbitrageMaxInputWax);
+        if (executing)
+        {
+            // The dry run spends the account's own WAX, so never look for trades it could not pay for.
+            var balance = await execution.GetBalanceAsync(wax, ct);
+            maxWax = Math.Min(maxWax, balance);
+            if (maxWax <= 0)
+            {
+                state.MarkSkipped($"{cfg.ArbitrageAccount} holds no WAX to trade with.");
+                return;
             }
         }
 
-        log.LogInformation(
-            "Arbitrage scanner starting: intervalSeconds={IntervalSeconds}, maxInputWax={MaxInputWax}, maxTokensPerScan={MaxTokensPerScan}, discordConfigured={DiscordConfigured}, executionEnabled={ExecutionEnabled}",
-            intervalSeconds,
-            cfg.ArbitrageMaxInputWax,
-            cfg.ArbitrageMaxTokensPerScan,
-            !string.IsNullOrWhiteSpace(cfg.ArbitrageDiscordWebhookUrl),
-            cfg.ArbitrageExecutionEnabled);
-
-        await RunScanSafely(ct);
-
-        var interval = TimeSpan.FromSeconds(intervalSeconds);
-        using var timer = new PeriodicTimer(interval);
-
-        while (await timer.WaitForNextTickAsync(ct))
-            await RunScanSafely(ct);
-    }
-
-    private async Task RunScanSafely(CancellationToken ct)
-    {
+        var opportunities = await FindOpportunitiesAsync(cfg, wax, ToRaw(maxWax), executing, stats, ct);
+        var result = await TryExecuteAsync(cfg, wax, opportunities, executing, ct);
         try
         {
-            await RunScan(ct);
+            await CompareWithAlcorAsync(cfg, wax, stats, ct);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
+            // Only statistics: it must not hide the outcome of the scan or of a trade.
+            log.LogWarning(ex, "Comparing routes with Alcor failed");
         }
-        catch (Exception ex)
-        {
-            state.MarkScanFailed(ex);
-            log.LogError(ex, "Arbitrage scan failed");
-        }
+
+        if (opportunities.Count > 0) await PostOpportunitiesAsync(cfg, wax, opportunities, result, ct);
+        else await PostHeartbeatAsync(cfg, executing, stats, ct);
+
+        state.MarkScanCompleted(
+            stats.Candidates, stats.Lookups, stats.Candidates, opportunities.Count, stats.Rejected,
+            stats.Compared, stats.NeoBetter, stats.BestImprovement, stats.BestComparison);
+        log.LogInformation(
+            "Arbitrage scan done: candidates={Candidates}, rejectedBySimulation={Rejected}, confirmed={Confirmed}, compared={Compared}, neoBetter={NeoBetter}, bestImprovement={BestImprovement}% ({BestComparison}). {Result}",
+            stats.Candidates, stats.Rejected, opportunities.Count, stats.Compared, stats.NeoBetter,
+            stats.BestImprovement, stats.BestComparison, result.Summary);
     }
 
-    private async Task RunScan(CancellationToken ct)
+    private async Task<IReadOnlyList<Opportunity>> FindOpportunitiesAsync(
+        AppSettings cfg, ChainToken wax, long maxRaw, bool executing, ScanStats stats, CancellationToken ct)
     {
-        var cfg = settings.Value;
-        var probeAmounts = GetProbeAmounts(cfg);
-        if (probeAmounts.Count == 0)
+        var confirmed = new Dictionary<string, Opportunity>(StringComparer.Ordinal);
+        var avoid = new HashSet<string>(StringComparer.Ordinal);
+        var started = DateTimeOffset.UtcNow;
+        for (var round = 0; round < SearchRounds && DateTimeOffset.UtcNow - started < SearchBudget; round++)
         {
-            log.LogWarning("Arbitrage scanner has no WAX probe amounts to evaluate");
-            state.MarkSkipped("Scanner has no WAX probe amounts to evaluate.");
-            return;
-        }
-
-        state.MarkScanStarted();
-        log.LogInformation(
-            "Arbitrage scan started: probeAmounts={ProbeAmounts}, maxTokensPerScan={MaxTokensPerScan}, minProfitWax={MinProfitWax}, minProfitPercent={MinProfitPercent}",
-            string.Join(',', probeAmounts.Select(FormatWax)),
-            cfg.ArbitrageMaxTokensPerScan,
-            cfg.ArbitrageMinProfitWax,
-            cfg.ArbitrageMinProfitPercent);
-
-        await using var scope = scopes.CreateAsyncScope();
-        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-        var tokens = await scope.ServiceProvider.GetRequiredService<TokenCatalogService>().GetTokensAsync(db, ct);
-        var alcorRouter = scope.ServiceProvider.GetRequiredService<AlcorRouterService>();
-        var neoRouter = scope.ServiceProvider.GetRequiredService<NeoRouteQuoteService>();
-
-        var wax = tokens.FirstOrDefault(IsWaxToken) ?? new TokenCatalogItem(
-            "wax-eosio.token",
-            "eosio.token",
-            "WAX",
-            WaxPrecision,
-            "default",
-            PopularityScore: 10_000,
-            IsTrusted: true);
-
-        var candidates = tokens
-            .Where(t => !IsWaxToken(t))
-            .Where(t => !string.IsNullOrWhiteSpace(t.Id) && !string.IsNullOrWhiteSpace(t.Contract) && !string.IsNullOrWhiteSpace(t.Symbol))
-            .Where(t => t.Precision is >= 0 and <= 18)
-            .OrderByDescending(t => t.IsTrusted)
-            .ThenByDescending(t => t.PopularityScore)
-            .ThenBy(t => t.Symbol)
-            .ToArray();
-
-        if (cfg.ArbitrageMaxTokensPerScan > 0)
-            candidates = candidates.Take(cfg.ArbitrageMaxTokensPerScan).ToArray();
-
-        log.LogInformation(
-            "Arbitrage scan loaded {CandidateCount} candidate tokens from {TokenCount} catalog tokens",
-            candidates.Length,
-            tokens.Count);
-
-        var opportunities = new List<ArbitrageOpportunity>();
-        int routeLookups = 0;
-        int rejectedUnsafeNeoRoutes = 0;
-        int rejectedSuspiciousRoundTrips = 0;
-        int neoSuppressedForContractSafety = 0;
-        var routeDiagnostics = new ArbitrageRouteDiagnostics();
-        int delayMs = Math.Clamp(cfg.ArbitrageRequestDelayMilliseconds, 0, 5_000);
-
-        foreach (var token in candidates)
-        {
-            // TokenCatalogService already removes the durable route_excluded_tokens deny-list.
-            // Intermediate NeoOnEdge hops are independently checked by NeoRouteQuoteService.
-            const bool includeNeoRoutes = true;
-
-            foreach (var inputWax in probeAmounts)
+            var plans = new List<RoutePlan>();
+            foreach (var probe in ProbeAmounts(cfg, maxRaw))
             {
-                var rawWax = ToRawAmount(inputWax, WaxPrecision);
-                if (rawWax is null)
-                    continue;
+                stats.Lookups++;
+                plans.AddRange(await engine.FindCyclesAsync(WaxId, probe, cfg.ArbitrageMaxHops, avoid, ct));
+            }
 
-                var buyCandidates = await GetQuoteCandidatesAsync(
-                    alcorRouter,
-                    neoRouter,
-                    wax.Id,
-                    token.Id,
-                    rawWax.Value,
-                    WaxPrecision,
-                    token.Precision,
-                    cfg,
-                    includeNeoRoutes,
-                    ct,
-                    routeDiagnostics);
+            var candidates = plans
+                .GroupBy(plan => plan.Legs[0].Path.Key)
+                .Where(group => !confirmed.ContainsKey(group.Key))
+                .Select(group => BestSize(group.MaxBy(Profit)!, maxRaw))
+                .Where(plan => Profit(plan) >= RequiredProfit(cfg, plan.Legs[0].AmountIn))
+                .OrderByDescending(Profit)
+                .Take(CandidatesPerRound)
+                .ToArray();
+            if (candidates.Length == 0) break;
+            stats.Candidates += candidates.Length;
 
-                routeLookups += buyCandidates.LookupCount;
-
-                foreach (var buyRoute in buyCandidates.Routes)
+            var rejected = 0;
+            foreach (var plan in candidates)
+            {
+                if (engine.IsBlocked(plan) || plan.Legs[0].Path.Hops.Any(hop => avoid.Contains(hop.Pool.Key))) continue; // shares a pool or token that just failed
+                var minimum = plan.Legs[0].AmountIn + RequiredProfit(cfg, plan.Legs[0].AmountIn);
+                var check = await engine.VerifyAsync(wax, wax, plan, minimum, executing ? cfg.ArbitrageAccount : null, ct);
+                if (check.Status == VerificationStatus.Confirmed)
                 {
-                    var sellCandidates = await GetQuoteCandidatesAsync(
-                        alcorRouter,
-                        neoRouter,
-                        token.Id,
-                        wax.Id,
-                        buyRoute.OutputRaw,
-                        token.Precision,
-                        WaxPrecision,
-                        cfg,
-                        includeNeoRoutes,
-                        ct,
-                        routeDiagnostics);
-
-                    routeLookups += sellCandidates.LookupCount;
-
-                    foreach (var sellRoute in sellCandidates.Routes)
-                    {
-                        decimal profitWax = sellRoute.OutputAmount - inputWax;
-                        if (profitWax <= 0)
-                            continue;
-
-                        decimal profitPercent = inputWax == 0 ? 0 : profitWax / inputWax * 100m;
-                        if (profitPercent > MaxReasonableDryRunProfitPercent)
-                        {
-                            rejectedSuspiciousRoundTrips++;
-                            log.LogWarning(
-                                "Rejected suspicious arbitrage quote for {Token}: {InputWax} WAX -> {FinalWax} WAX ({ProfitPercent}%) via {BuySource}/{SellSource}",
-                                token.Id,
-                                inputWax,
-                                sellRoute.OutputAmount,
-                                profitPercent,
-                                buyRoute.Source,
-                                sellRoute.Source);
-                            continue;
-                        }
-
-                        if (profitWax < cfg.ArbitrageMinProfitWax || profitPercent < cfg.ArbitrageMinProfitPercent)
-                            continue;
-
-                        opportunities.Add(new ArbitrageOpportunity(
-                            token,
-                            inputWax,
-                            sellRoute.OutputAmount,
-                            profitWax,
-                            profitPercent,
-                            buyRoute,
-                            sellRoute));
-                    }
+                    confirmed[plan.Legs[0].Path.Key] = new Opportunity(plan, minimum, check.Received);
+                }
+                else if (check.Status == VerificationStatus.Rejected)
+                {
+                    rejected++;
+                    avoid.UnionWith(await engine.BlockAsync(plan, check.Reason, ct));
                 }
             }
 
-            if (delayMs > 0)
-                await Task.Delay(delayMs, ct);
+            stats.Rejected += rejected;
+            // Rejected pools are blocked now; look again in case they were hiding real opportunities.
+            if (rejected == 0) break;
         }
 
-        var top = opportunities
-            .Where(IsAlertSafeOpportunity)
-            .OrderByDescending(x => x.ProfitWax)
-            .ThenByDescending(x => x.ProfitPercent)
-            .Take(Math.Clamp(cfg.ArbitrageAlertTopCount, 1, 25))
-            .ToArray();
-        LogRouteDiagnostics(routeDiagnostics);
-
-        if (top.Length > 0)
-        {
-            var executionResult = await TryExecuteTopOpportunityAsync(top, wax, alcorRouter, neoRouter, cfg, ct);
-            await PostOpportunities(top, candidates.Length, routeLookups, executionResult, ct);
-            state.MarkScanCompleted(
-                candidates.Length,
-                routeLookups,
-                opportunities.Count,
-                top.Length,
-                rejectedUnsafeNeoRoutes,
-                rejectedSuspiciousRoundTrips,
-                neoSuppressedForContractSafety,
-                routeDiagnostics.ComparableQuoteCount,
-                routeDiagnostics.NeoBetterQuoteCount,
-                routeDiagnostics.BestImprovementPercent,
-                routeDiagnostics.BestComparison);
-            log.LogInformation(
-                "Arbitrage scan found {Count} dry-run opportunities across {Candidates} tokens (alerted={Alerted}, rejectedUnsafeNeoRoutes={RejectedUnsafeNeoRoutes}, rejectedSuspiciousRoundTrips={RejectedSuspiciousRoundTrips}, neoSuppressedForContractSafety={NeoSuppressedForContractSafety})",
-                opportunities.Count,
-                candidates.Length,
-                top.Length,
-                rejectedUnsafeNeoRoutes,
-                rejectedSuspiciousRoundTrips,
-                neoSuppressedForContractSafety);
-            return;
-        }
-
-        await PostNoOpportunityHeartbeat(candidates.Length, routeLookups, ct);
-        state.MarkScanCompleted(
-            candidates.Length,
-            routeLookups,
-            opportunities.Count,
-            0,
-            rejectedUnsafeNeoRoutes,
-            rejectedSuspiciousRoundTrips,
-            neoSuppressedForContractSafety,
-            routeDiagnostics.ComparableQuoteCount,
-            routeDiagnostics.NeoBetterQuoteCount,
-            routeDiagnostics.BestImprovementPercent,
-            routeDiagnostics.BestComparison);
-        log.LogInformation(
-            "Arbitrage scan found no alert-safe opportunities across {Candidates} tokens (rawOpportunities={RawOpportunities}, rejectedUnsafeNeoRoutes={RejectedUnsafeNeoRoutes}, rejectedSuspiciousRoundTrips={RejectedSuspiciousRoundTrips}, neoSuppressedForContractSafety={NeoSuppressedForContractSafety})",
-            candidates.Length,
-            opportunities.Count,
-            rejectedUnsafeNeoRoutes,
-            rejectedSuspiciousRoundTrips,
-            neoSuppressedForContractSafety);
+        return confirmed.Values.OrderByDescending(x => x.Profit).Take(Math.Clamp(cfg.ArbitrageAlertTopCount, 1, 25)).ToArray();
     }
 
-    private async Task<QuoteCandidateSet> GetQuoteCandidatesAsync(
-        AlcorRouterService alcorRouter,
-        NeoRouteQuoteService neoRouter,
-        string input,
-        string output,
-        long rawAmount,
-        int inputPrecision,
-        int outputPrecision,
-        AppSettings cfg,
-        bool includeNeoRoutes,
-        CancellationToken ct,
-        ArbitrageRouteDiagnostics? routeDiagnostics = null,
-        bool useAlcorCache = true,
-        bool includeSplitRoutes = true,
-        double? slippageOverride = null)
+    /// <summary>Profit over size has a single peak on one route, so a ternary search finds the best amount.</summary>
+    private RoutePlan BestSize(RoutePlan plan, long maxRaw)
     {
-        var receiver = cfg.ArbitrageExecutionEnabled && !string.IsNullOrWhiteSpace(cfg.ArbitrageAccount)
-            ? cfg.ArbitrageAccount
-            : cfg.ContractAccount;
-        var quotes = new List<RouteQuote>(2);
-        var maxHops = EffectiveArbitrageMaxHops(cfg);
-        var lookupCount = 0;
-        var slippage = slippageOverride ?? cfg.ArbitrageSlippage;
-
-        routeDiagnostics?.RecordAttempt("Alcor");
-        var alcor = useAlcorCache
-            ? await alcorRouter.GetRouteAsync(
-                input,
-                output,
-                rawAmount,
-                inputPrecision,
-                receiver,
-                slippage,
-                maxHops,
-                ct)
-            : await alcorRouter.GetFreshRouteAsync(
-                input,
-                output,
-                rawAmount,
-                inputPrecision,
-                receiver,
-                slippage,
-                maxHops,
-                ct);
-        lookupCount++;
-
-        if (alcor is not null)
+        long low = 1, high = maxRaw;
+        var best = plan;
+        for (var i = 0; i < 40 && high - low > 1000; i++)
         {
-            routeDiagnostics?.RecordSuccess("Alcor");
-            AddRouteQuote(
-                quotes,
-                "Alcor",
-                rawAmount,
-                alcor.Output,
-                outputPrecision,
-                alcor.Memo,
-                "swap.alcor",
-                Math.Max(1, alcor.Route.Length),
-                alcor.Route.Length > 0 ? string.Join(" -> ", alcor.Route.Select(x => $"pool {x}")) : "router",
-                [new RouteLeg("Alcor", rawAmount, ToTokenAmount(rawAmount, inputPrecision), ParseRouteAmount(alcor.Output), Math.Max(1, alcor.Route.Length), alcor.Route.Length > 0 ? string.Join(" -> ", alcor.Route.Select(x => $"pool {x}")) : "router", "swap.alcor", alcor.Memo)]);
-        }
-        else
-        {
-            routeDiagnostics?.RecordFailure(
-                "Alcor",
-                "Alcor router returned no route.",
-                input,
-                output,
-                rawAmount,
-                inputPrecision,
-                useAlcorCache,
-                "direct");
-        }
-
-        if (includeNeoRoutes)
-        {
-            routeDiagnostics?.RecordAttempt("NeoOnEdge");
-            var neoQuote = await neoRouter.GetRouteQuoteAsync(
-                    input,
-                    output,
-                    rawAmount,
-                    receiver,
-                    inputPrecision,
-                    outputPrecision,
-                    slippage,
-                    maxHops,
-                    cfg.ContractAccount,
-                    ct,
-                    readAlcorCache: useAlcorCache);
-            var neo = neoQuote.Route;
-            lookupCount++;
-
-            if (neo is not null)
-            {
-                routeDiagnostics?.RecordSuccess("NeoOnEdge");
-                var neoSteps = neo.Steps.Count > 0
-                    ? string.Join(" -> ", neo.Steps.Select(step => $"{step.FromSymbol}->{step.ToSymbol} via {SourceLabel(step.Src)} pool {step.PairId}"))
-                    : $"{SourceLabel(neo.Src)} pool {neo.PairId}";
-                AddRouteQuote(
-                    quotes,
-                    "NeoOnEdge",
-                    rawAmount,
-                    neo.Output,
-                    outputPrecision,
-                    neo.Memo,
-                    cfg.ContractAccount,
-                    Math.Max(1, neo.Steps.Count),
-                    neoSteps,
-                    [new RouteLeg("NeoOnEdge", rawAmount, ToTokenAmount(rawAmount, inputPrecision), ParseRouteAmount(neo.Output), Math.Max(1, neo.Steps.Count), neoSteps, cfg.ContractAccount, neo.Memo)]);
-            }
-            else
-            {
-                routeDiagnostics?.RecordFailure(
-                    "NeoOnEdge",
-                    neoQuote.Reason ?? "NeoOnEdge route quote returned no route.",
-                    input,
-                    output,
-                    rawAmount,
-                    inputPrecision,
-                    useAlcorCache,
-                    "direct");
-            }
-        }
-
-        var directAlcorQuote = quotes.FirstOrDefault(route =>
-            route.Source.Equals("Alcor", StringComparison.OrdinalIgnoreCase));
-        var directNeoQuote = quotes.FirstOrDefault(route =>
-            route.Source.Equals("NeoOnEdge", StringComparison.OrdinalIgnoreCase));
-        if (directAlcorQuote is not null && directNeoQuote is not null)
-        {
-            routeDiagnostics?.RecordQuoteComparison(
-                directNeoQuote.Source,
-                input,
-                output,
-                rawAmount,
-                directNeoQuote.OutputAmount,
-                directAlcorQuote.OutputAmount);
-        }
-
-        if (includeSplitRoutes && includeNeoRoutes && quotes.Count >= 2)
-        {
-            var split = await GetBestSplitQuoteAsync(
-                alcorRouter,
-                neoRouter,
-                input,
-                output,
-                rawAmount,
-                inputPrecision,
-                outputPrecision,
-                cfg,
-                maxHops,
-                receiver,
-                ct,
-                routeDiagnostics);
-
-            lookupCount += split.LookupCount;
-            var bestDirectOutput = quotes.Max(x => x.OutputAmount);
-            if (split.Route is not null && directAlcorQuote is not null)
-            {
-                routeDiagnostics?.RecordQuoteComparison(
-                    split.Route.Source,
-                    input,
-                    output,
-                    rawAmount,
-                    split.Route.OutputAmount,
-                    directAlcorQuote.OutputAmount);
-            }
-            if (split.Route is not null && IsMeaningfullyBetter(split.Route.OutputAmount, bestDirectOutput))
-                quotes.Add(split.Route);
-        }
-
-        return new QuoteCandidateSet(quotes
-            .OrderByDescending(x => x.OutputAmount)
-            .ToArray(), lookupCount);
-    }
-
-    private async Task<SplitQuoteResult> GetBestSplitQuoteAsync(
-        AlcorRouterService alcorRouter,
-        NeoRouteQuoteService neoRouter,
-        string input,
-        string output,
-        long rawAmount,
-        int inputPrecision,
-        int outputPrecision,
-        AppSettings cfg,
-        int maxHops,
-        string receiver,
-        CancellationToken ct,
-        ArbitrageRouteDiagnostics? routeDiagnostics = null)
-    {
-        int[] alcorPercentages = [25, 50, 75];
-        RouteQuote? best = null;
-        int lookupCount = 0;
-
-        foreach (var alcorPercent in alcorPercentages.Take(MaxSplitLegs))
-        {
-            var alcorRaw = rawAmount * alcorPercent / 100;
-            var neoRaw = rawAmount - alcorRaw;
-            if (alcorRaw <= 0 || neoRaw <= 0)
-                continue;
-
-            routeDiagnostics?.RecordAttempt("SplitAlcorLeg");
-            var alcor = await alcorRouter.GetRouteAsync(
-                input,
-                output,
-                alcorRaw,
-                inputPrecision,
-                receiver,
-                cfg.ArbitrageSlippage,
-                maxHops,
-                ct);
-            lookupCount++;
-
-            routeDiagnostics?.RecordAttempt("SplitNeoLeg");
-            var neoQuote = await neoRouter.GetRouteQuoteAsync(
-                input,
-                output,
-                neoRaw,
-                receiver,
-                inputPrecision,
-                outputPrecision,
-                cfg.ArbitrageSlippage,
-                maxHops,
-                cfg.ContractAccount,
-                ct);
-            var neo = neoQuote.Route;
-            lookupCount++;
-
-            if (alcor is null)
-            {
-                routeDiagnostics?.RecordFailure(
-                    "SplitAlcorLeg",
-                    "Alcor router returned no split-leg route.",
-                    input,
-                    output,
-                    alcorRaw,
-                    inputPrecision,
-                    readAlcorCache: true,
-                    "split");
-            }
-            else
-            {
-                routeDiagnostics?.RecordSuccess("SplitAlcorLeg");
-            }
-
-            if (neo is null)
-            {
-                routeDiagnostics?.RecordFailure(
-                    "SplitNeoLeg",
-                    neoQuote.Reason ?? "NeoOnEdge split leg returned no route.",
-                    input,
-                    output,
-                    neoRaw,
-                    inputPrecision,
-                    readAlcorCache: true,
-                    "split");
-            }
-            else
-            {
-                routeDiagnostics?.RecordSuccess("SplitNeoLeg");
-            }
-
-            if (alcor is null || neo is null)
-                continue;
-
-            var alcorOutput = ParseRouteAmount(alcor.Output);
-            var neoOutput = ParseRouteAmount(neo.Output);
-            if (alcorOutput <= 0 || neoOutput <= 0)
-                continue;
-
-            var alcorSteps = alcor.Route.Length > 0
-                ? string.Join(" -> ", alcor.Route.Select(x => $"pool {x}"))
-                : "router";
-            var neoSteps = neo.Steps.Count > 0
-                ? string.Join(" -> ", neo.Steps.Select(step => $"{step.FromSymbol}->{step.ToSymbol} via {SourceLabel(step.Src)} pool {step.PairId}"))
-                : $"{SourceLabel(neo.Src)} pool {neo.PairId}";
-
-            var legs = new[]
-            {
-                new RouteLeg("Alcor", alcorRaw, ToTokenAmount(alcorRaw, inputPrecision), alcorOutput, Math.Max(1, alcor.Route.Length), alcorSteps, "swap.alcor", alcor.Memo),
-                new RouteLeg("NeoOnEdge", neoRaw, ToTokenAmount(neoRaw, inputPrecision), neoOutput, Math.Max(1, neo.Steps.Count), neoSteps, cfg.ContractAccount, neo.Memo),
-            };
-
-            var totalOutput = alcorOutput + neoOutput;
-            var outputRaw = ToRawAmount(totalOutput, outputPrecision);
-            if (outputRaw is null)
-                continue;
-
-            var quote = new RouteQuote(
-                "Split",
-                totalOutput,
-                outputRaw.Value,
-                FormatTokenAmount(totalOutput, outputPrecision),
-                "split-dry-run",
-                "",
-                legs.Length,
-                FormatSplitSteps(legs),
-                legs);
-
-            if (best is null || quote.OutputAmount > best.OutputAmount)
-                best = quote;
-        }
-
-        return new SplitQuoteResult(best, lookupCount);
-    }
-
-    private static void AddRouteQuote(
-        ICollection<RouteQuote> quotes,
-        string source,
-        long inputRaw,
-        string output,
-        int outputPrecision,
-        string memo,
-        string contract,
-        int hops,
-        string steps,
-        IReadOnlyList<RouteLeg> legs)
-    {
-        decimal outputAmount = ParseRouteAmount(output);
-        var outputRaw = ToRawAmount(outputAmount, outputPrecision);
-        if (outputRaw is null || outputAmount <= 0)
-            return;
-
-        var executableLegs = legs
-            .Select(leg => leg with
-            {
-                InputRaw = leg.InputRaw > 0 ? leg.InputRaw : inputRaw,
-                Contract = string.IsNullOrWhiteSpace(leg.Contract) ? contract : leg.Contract,
-                Memo = string.IsNullOrWhiteSpace(leg.Memo) ? memo : leg.Memo
-            })
-            .ToArray();
-
-        quotes.Add(new RouteQuote(source, outputAmount, outputRaw.Value, output, memo, contract, hops, steps, executableLegs));
-    }
-
-    private async Task<ExecutionPlan?> GetFreshExecutionPlanAsync(
-        ArbitrageOpportunity opportunity,
-        TokenCatalogItem wax,
-        AlcorRouterService alcorRouter,
-        NeoRouteQuoteService neoRouter,
-        AppSettings cfg,
-        CancellationToken ct)
-    {
-        var inputRaw = ToRawAmount(opportunity.InputWax, WaxPrecision);
-        if (inputRaw is null)
-            return null;
-
-        var executionSlippage = Math.Clamp(cfg.ArbitrageExecutionSlippage, 0.1, 25.0);
-        const bool includeNeoRoutes = true;
-        var buyCandidates = await GetQuoteCandidatesAsync(
-            alcorRouter,
-            neoRouter,
-            wax.Id,
-            opportunity.Token.Id,
-            inputRaw.Value,
-            WaxPrecision,
-            opportunity.Token.Precision,
-            cfg,
-            includeNeoRoutes,
-            ct,
-            useAlcorCache: false,
-            includeSplitRoutes: true,
-            slippageOverride: executionSlippage);
-
-        ExecutionPlan? best = null;
-        foreach (var buyRoute in buyCandidates.Routes.Where(IsAutoExecutableRoute))
-        {
-            var sellCandidates = await GetQuoteCandidatesAsync(
-                alcorRouter,
-                neoRouter,
-                opportunity.Token.Id,
-                wax.Id,
-                buyRoute.OutputRaw,
-                opportunity.Token.Precision,
-                WaxPrecision,
-                cfg,
-                includeNeoRoutes,
-                ct,
-                useAlcorCache: false,
-                includeSplitRoutes: true,
-                slippageOverride: executionSlippage);
-
-            var sellRoute = sellCandidates.Routes
-                .Where(IsAutoExecutableRoute)
-                .OrderByDescending(route => route.OutputAmount)
-                .FirstOrDefault();
-            if (sellRoute is null)
-                continue;
-
-            var profitWax = sellRoute.OutputAmount - opportunity.InputWax;
-            var profitPercent = opportunity.InputWax > 0
-                ? profitWax / opportunity.InputWax * 100m
-                : 0;
-            if (profitWax < cfg.ArbitrageMinProfitWax ||
-                profitPercent < cfg.ArbitrageMinProfitPercent ||
-                profitPercent > MaxReasonableDryRunProfitPercent)
-                continue;
-
-            var candidate = new ExecutionPlan(buyRoute, sellRoute, executionSlippage);
-            if (best is null || candidate.SellRoute.OutputAmount > best.SellRoute.OutputAmount)
-                best = candidate;
+            var left = engine.Resize(plan, low + (high - low) / 3);
+            var right = engine.Resize(plan, high - (high - low) / 3);
+            if (Profit(left) > Profit(best)) best = left;
+            if (Profit(right) > Profit(best)) best = right;
+            if (Profit(left) < Profit(right)) low = left.Legs[0].AmountIn;
+            else high = right.Legs[0].AmountIn;
         }
 
         return best;
     }
 
-    private async Task<ExecutionAttemptResult> TryExecuteTopOpportunityAsync(
-        IReadOnlyList<ArbitrageOpportunity> opportunities,
-        TokenCatalogItem wax,
-        AlcorRouterService alcorRouter,
-        NeoRouteQuoteService neoRouter,
-        AppSettings cfg,
-        CancellationToken ct)
+    private async Task<ExecutionResult> TryExecuteAsync(
+        AppSettings cfg, ChainToken wax, IReadOnlyList<Opportunity> opportunities, bool executing, CancellationToken ct)
     {
-        if (!cfg.ArbitrageExecutionEnabled || !execution.IsConfigured)
-        {
-            log.LogInformation("Automatic arbitrage execution is disabled; scanner will only publish quote results");
-            return new ExecutionAttemptResult(false, false, "Automatic execution is disabled for this scanner.");
-        }
-
-        var opportunity = opportunities.FirstOrDefault(x =>
-            x.InputWax <= cfg.ArbitrageMaxExecutionWax &&
-            IsAutoExecutableRoute(x.BuyRoute) &&
-            IsAutoExecutableRoute(x.SellRoute));
-        if (opportunity is null)
-        {
-            log.LogInformation(
-                "Automatic arbitrage execution skipped because no opportunity met the executable-route and max-execution filters (maxExecutionWax={MaxExecutionWax})",
-                cfg.ArbitrageMaxExecutionWax);
-            return new ExecutionAttemptResult(false, false, "No opportunity met the automatic execution rules in this scan.");
-        }
+        if (!executing) return new ExecutionResult(false, "Automatic execution is disabled.");
+        if (opportunities.Count == 0) return new ExecutionResult(false, "No round trip passed the simulation.");
 
         var preflight = await execution.GetExecutorPreflightAsync(forceRefresh: false, ct);
         state.MarkExecutorPreflight(preflight);
-        if (!preflight.Ready)
-        {
-            log.LogError(
-                "Automatic arbitrage execution skipped because executor preflight failed at {Stage}: {Error}",
-                preflight.Stage,
-                preflight.Error);
-            return new ExecutionAttemptResult(
-                false,
-                false,
-                $"Automatic execution skipped: executor preflight failed at {preflight.Stage}: {preflight.Error ?? "unknown error"}.");
-        }
+        if (!preflight.Ready) return new ExecutionResult(false, $"Executor is not ready ({preflight.Stage}): {preflight.Error}");
 
         var cooldown = TimeSpan.FromMinutes(Math.Clamp(cfg.ArbitrageExecutionCooldownMinutes, 1, 1_440));
-        var lockKey = $"arbitrage:execution:{opportunity.Token.Id}";
-        if (!await _cache.StringSetAsync(lockKey, "1", cooldown, When.NotExists))
-        {
-            log.LogInformation(
-                "Automatic arbitrage execution skipped for {Token} because the cooldown lock is active",
-                opportunity.Token.Id);
-            return new ExecutionAttemptResult(false, false, $"Execution cooldown is active for {opportunity.Token.Symbol} ({opportunity.Token.Id}).");
-        }
-
-        try
-        {
-            var executionPlan = await GetFreshExecutionPlanAsync(
-                opportunity,
-                wax,
-                alcorRouter,
-                neoRouter,
-                cfg,
-                ct);
-            if (executionPlan is null)
-            {
-                log.LogInformation(
-                    "Skipped stale arbitrage opportunity for {Token}; fresh execution quotes no longer met the profit threshold",
-                    opportunity.Token.Id);
-                return new ExecutionAttemptResult(true, false, $"Fresh execution quotes for {opportunity.Token.Symbol} ({opportunity.Token.Id}) no longer met the profit threshold.");
-            }
-
-            var beforeTokenBalance = await execution.GetBalanceAsync(opportunity.Token, ct);
-            var inputRaw = ToRawAmount(opportunity.InputWax, WaxPrecision)
-                ?? throw new InvalidOperationException("Could not convert arbitrage WAX input to a raw amount.");
-
-            var buyTransactions = await ExecuteRouteAsync(
-                wax,
-                inputRaw,
-                executionPlan.BuyRoute,
-                ct);
-
-            var receivedToken = await WaitForBalanceIncreaseAsync(
-                opportunity.Token,
-                beforeTokenBalance,
-                cfg.ArbitrageBalanceWaitSeconds,
-                ct);
-            var receivedRaw = ToRawAmount(receivedToken, opportunity.Token.Precision);
-            if (receivedRaw is null)
-                throw new InvalidOperationException($"Buy transactions {string.Join(", ", buyTransactions)} produced no observable {opportunity.Token.Symbol} balance increase.");
-
-            var sellCandidates = await GetQuoteCandidatesAsync(
-                alcorRouter,
-                neoRouter,
-                opportunity.Token.Id,
-                wax.Id,
-                receivedRaw.Value,
-                opportunity.Token.Precision,
-                WaxPrecision,
-                cfg,
-                includeNeoRoutes: true,
-                ct,
-                useAlcorCache: false,
-                includeSplitRoutes: true,
-                slippageOverride: executionPlan.Slippage);
-            var sellRoute = sellCandidates.Routes
-                .Where(IsAutoExecutableRoute)
-                .OrderByDescending(x => x.OutputAmount)
-                .FirstOrDefault()
-                ?? throw new InvalidOperationException("No executable unwind route was available after the buy leg.");
-
-            var sellTransactions = await ExecuteRouteAsync(
-                opportunity.Token,
-                receivedRaw.Value,
-                sellRoute,
-                ct);
-
-            log.LogWarning(
-                "Executed arbitrage round trip for {Token}: input={InputWax} WAX expectedFinal={ExpectedFinalWax} WAX buyTrx={BuyTransaction} sellTrx={SellTransaction}",
-                opportunity.Token.Id,
-                opportunity.InputWax,
-                sellRoute.OutputAmount,
-                string.Join(", ", buyTransactions),
-                string.Join(", ", sellTransactions));
-
-            await SendDiscordMessage(
-                $"**NeoOnEdge arbitrage executed**\n" +
-                $"{FormatWax(opportunity.InputWax)} WAX -> {opportunity.Token.Symbol} -> expected {FormatWax(sellRoute.OutputAmount)} WAX\n" +
-                $"Buy: `{string.Join(", ", buyTransactions)}`\nSell: `{string.Join(", ", sellTransactions)}`",
-                ct);
-            return new ExecutionAttemptResult(
-                true,
-                true,
-                $"Automatic execution submitted for {opportunity.Token.Symbol}: buy `{string.Join(", ", buyTransactions)}`, sell `{string.Join(", ", sellTransactions)}`.");
-        }
-        catch (Exception ex)
-        {
-            log.LogError(ex, "Automatic arbitrage execution failed for {Token}", opportunity.Token.Id);
-            await SendDiscordMessage(
-                $"**NeoOnEdge automatic arbitrage failed**\nToken: {opportunity.Token.Id}\nError: {ex.Message}",
-                ct);
-            return new ExecutionAttemptResult(true, false, $"Automatic execution failed for {opportunity.Token.Symbol} ({opportunity.Token.Id}): {ex.Message}");
-        }
-    }
-
-    private async Task<IReadOnlyList<string>> ExecuteRouteAsync(
-        TokenCatalogItem token,
-        long expectedInputRaw,
-        RouteQuote route,
-        CancellationToken ct)
-    {
-        if (route.Source.Equals("Split", StringComparison.OrdinalIgnoreCase))
-        {
-            var executableLegs = route.Legs
-                .Where(leg => leg.InputRaw > 0)
-                .ToArray();
-            if (executableLegs.Length == 0)
-                throw new InvalidOperationException("Split route has no executable legs.");
-
-            var totalRaw = executableLegs.Sum(leg => leg.InputRaw);
-            if (totalRaw != expectedInputRaw)
-                throw new InvalidOperationException($"Split route input mismatch. Expected {expectedInputRaw}, got {totalRaw}.");
-
-            var transactionIds = new List<string>(executableLegs.Length);
-            foreach (var leg in executableLegs)
-            {
-                if (string.IsNullOrWhiteSpace(leg.Contract) || string.IsNullOrWhiteSpace(leg.Memo))
-                    throw new InvalidOperationException($"Split route leg {leg.Source} is missing execution metadata.");
-
-                var transactionId = await execution.TransferAsync(
-                    token,
-                    leg.InputRaw,
-                    leg.Contract,
-                    leg.Memo,
-                    ct);
-                transactionIds.Add(transactionId);
-            }
-
-            return transactionIds;
-        }
-
-        if (string.IsNullOrWhiteSpace(route.Contract) || string.IsNullOrWhiteSpace(route.Memo))
-            throw new InvalidOperationException("Route is missing execution metadata.");
-
-        return
-        [
-            await execution.TransferAsync(
-                token,
-                expectedInputRaw,
-                route.Contract,
-                route.Memo,
-                ct)
-        ];
-    }
-
-    private async Task<decimal> WaitForBalanceIncreaseAsync(
-        TokenCatalogItem token,
-        decimal previousBalance,
-        int timeoutSeconds,
-        CancellationToken ct)
-    {
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(timeoutSeconds, 5, 120));
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(1), ct);
-            var balance = await execution.GetBalanceAsync(token, ct);
-            if (balance > previousBalance)
-                return balance - previousBalance;
-        }
-
-        return 0;
-    }
-
-    private async Task PostOpportunities(
-        IReadOnlyList<ArbitrageOpportunity> opportunities,
-        int tokenCount,
-        int routeLookups,
-        ExecutionAttemptResult executionResult,
-        CancellationToken ct)
-    {
-        var cfg = settings.Value;
-        string signature = string.Join("|", opportunities.Select(x => string.Join(':',
-            x.Token.Id,
-            x.InputWax.ToString("0.########", CultureInfo.InvariantCulture),
-            x.BuyRoute.Source,
-            x.SellRoute.Source,
-            Math.Round(x.ProfitWax, 4),
-            Math.Round(x.ProfitPercent, 3))));
-
-        string key = $"arbitrage:discord:opportunity:{Hash(signature)}";
-        var cooldown = TimeSpan.FromMinutes(Math.Clamp(cfg.ArbitrageAlertCooldownMinutes, 1, 1_440));
-        if (!await _cache.StringSetAsync(key, "1", cooldown, When.NotExists))
-            return;
-
-        var lines = new List<string>
-        {
-            executionResult.Attempted || executionResult.Executed
-                ? "**NeoOnEdge arbitrage monitor**"
-                : "**NeoOnEdge quote-only arbitrage monitor**",
-            executionResult.Summary,
-            $"Scanned {tokenCount} tokens, {routeLookups} route quote attempts, max probe {FormatWax(cfg.ArbitrageMaxInputWax)} WAX.",
-            $"Threshold: +{cfg.ArbitrageMinProfitWax.ToString("0.########", CultureInfo.InvariantCulture)} WAX and +{cfg.ArbitrageMinProfitPercent.ToString("0.###", CultureInfo.InvariantCulture)}%.",
-            ""
-        };
-
-        int index = 1;
         foreach (var opportunity in opportunities)
         {
-            lines.Add(
-                $"#{index} **WAX -> {opportunity.Token.Symbol} -> WAX** | " +
-                $"{FormatWax(opportunity.InputWax)} WAX -> {FormatWax(opportunity.FinalWax)} WAX | " +
-                $"+{FormatWax(opportunity.ProfitWax)} WAX (+{opportunity.ProfitPercent.ToString("0.###", CultureInfo.InvariantCulture)}%)");
-            lines.Add(
-                $"Buy: {FormatRouteForDiscord(opportunity.BuyRoute)}. " +
-                $"Sell: {FormatRouteForDiscord(opportunity.SellRoute)}.");
-            index++;
-        }
+            var leg = opportunity.Plan.Legs[0];
+            var lockKey = $"arbitrage:execution:{Hash(leg.Path.Key)}";
+            if (!await cache.StringSetAsync(lockKey, "1", cooldown, When.NotExists)) continue;
 
-        await SendDiscordMessage(string.Join('\n', lines), ct);
-    }
-
-    private async Task PostNoOpportunityHeartbeat(int tokenCount, int routeLookups, CancellationToken ct)
-    {
-        var cfg = settings.Value;
-        int heartbeatMinutes = Math.Clamp(cfg.ArbitrageNoOpportunityHeartbeatMinutes, 0, 10_080);
-        if (heartbeatMinutes == 0)
-            return;
-
-        const string key = "arbitrage:discord:no-opportunity-heartbeat";
-        if (!await _cache.StringSetAsync(key, "1", TimeSpan.FromMinutes(heartbeatMinutes), When.NotExists))
-            return;
-
-        string content = string.Join('\n',
-            cfg.ArbitrageExecutionEnabled && execution.IsConfigured
-                ? "**NeoOnEdge arbitrage monitor**"
-                : "**NeoOnEdge quote-only arbitrage monitor**",
-            cfg.ArbitrageExecutionEnabled && execution.IsConfigured
-                ? "Automatic execution is enabled, but no opportunity qualified in this scan."
-                : "Automatic execution is disabled. These are quote calculations only.",
-            $"No opportunities above threshold in this scan. Scanned {tokenCount} tokens and made {routeLookups} route quote attempts.",
-            $"Max probe: {FormatWax(cfg.ArbitrageMaxInputWax)} WAX. Next heartbeat will wait at least {heartbeatMinutes} minutes.");
-
-        await SendDiscordMessage(content, ct);
-    }
-
-    private async Task SendDiscordMessage(string content, CancellationToken ct)
-    {
-        if (string.IsNullOrWhiteSpace(settings.Value.ArbitrageDiscordWebhookUrl))
-            return;
-
-        if (content.Length > 1_900)
-            content = content[..1_850] + "\n...truncated";
-
-        using var http = httpFactory.CreateClient();
-        using var response = await http.PostAsJsonAsync(
-            settings.Value.ArbitrageDiscordWebhookUrl,
-            new
+            var description = $"{wax.FormatAsset(leg.AmountIn)} via {Describe(leg.Path)}";
+            try
             {
-                username = "NeoOnEdge Arbitrage Monitor",
-                content
-            },
-            ct);
+                var transaction = await execution.TransferAsync(
+                    wax, leg.AmountIn, leg.Contract, engine.BuildMemo(leg, wax, opportunity.MinimumReturn, cfg.ArbitrageAccount), ct);
+                log.LogWarning("Executed arbitrage {Transaction}: {Description}, at least {Minimum} back", transaction, description, wax.FormatAsset(opportunity.MinimumReturn));
+                return new ExecutionResult(true, $"Executed {description}: `{transaction}`, at least {wax.FormatAsset(opportunity.MinimumReturn)} back.");
+            }
+            catch (ArbitrageRejectedException ex)
+            {
+                // Nothing left the account: somebody else took the price difference first. The next one may still work.
+                log.LogInformation("Opportunity gone before execution: {Description}: {Reason}", description, ex.Message);
+                await cache.KeyDeleteAsync(lockKey);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // The outcome may be unknown, so the lock stays and nothing else is sent in this scan.
+                log.LogError(ex, "Arbitrage execution failed: {Description}", description);
+                return new ExecutionResult(false, $"Execution failed for {description}: {ex.Message}");
+            }
+        }
 
-        if (!response.IsSuccessStatusCode)
+        return new ExecutionResult(false, "The confirmed round trips are in cooldown or were taken before execution.");
+    }
+
+    /// <summary>Measures how often routes across exchanges beat Alcor alone, on a rotating sample of tokens.</summary>
+    private async Task CompareWithAlcorAsync(AppSettings cfg, ChainToken wax, ScanStats stats, CancellationToken ct)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var catalog = await scope.ServiceProvider.GetRequiredService<TokenCatalogService>()
+            .GetTokensAsync(scope.ServiceProvider.GetRequiredService<AppDbContext>(), ct);
+        var tokens = catalog.Where(token => token.Id != WaxId && engine.FindToken(token.Id) is not null)
+            .Take(cfg.ArbitrageMaxTokensPerScan > 0 ? cfg.ArbitrageMaxTokensPerScan : 150)
+            .ToArray();
+        if (tokens.Length == 0) return;
+
+        for (var i = 0; i < Math.Min(ComparisonsPerScan, tokens.Length); i++)
         {
-            log.LogWarning(
-                "Discord arbitrage webhook returned HTTP {StatusCode}",
-                (int)response.StatusCode);
+            var token = tokens[comparisonOffset++ % tokens.Length];
+            stats.Lookups++;
+            var quote = await engine.CompareAsync(WaxId, token.Id, ToRaw(ComparisonWax), cfg.ArbitrageMaxHops, verify: false, ct);
+            var neo = Math.Max(quote.Neo?.NetOut ?? 0, quote.Split?.NetOut ?? 0);
+            if (quote.Alcor is null || neo == 0) continue;
+
+            stats.Compared++;
+            var improvement = ((decimal)neo / quote.Alcor.NetOut - 1) * 100;
+            if (improvement <= 0) continue;
+            stats.NeoBetter++;
+            if (improvement > stats.BestImprovement)
+            {
+                stats.BestImprovement = Math.Round(improvement, 4);
+                stats.BestComparison = $"{wax.FormatAsset(ToRaw(ComparisonWax))} to {token.Symbol} (simulation not run)";
+            }
+
+            if (cfg.ArbitrageRequestDelayMilliseconds > 0)
+                await Task.Delay(Math.Min(cfg.ArbitrageRequestDelayMilliseconds, 5_000), ct);
         }
     }
 
-    private void LogRouteDiagnostics(ArbitrageRouteDiagnostics diagnostics)
+    private async Task PostOpportunitiesAsync(
+        AppSettings cfg, ChainToken wax, IReadOnlyList<Opportunity> opportunities, ExecutionResult result, CancellationToken ct)
     {
-        if (diagnostics.TotalAttempts == 0)
-            return;
+        var signature = string.Join('|', opportunities.Select(x => x.Plan.Legs[0].Path.Key)) + result.Executed;
+        var cooldown = TimeSpan.FromMinutes(Math.Clamp(cfg.ArbitrageAlertCooldownMinutes, 1, 1_440));
+        if (!result.Executed && !await cache.StringSetAsync($"arbitrage:discord:opportunity:{Hash(signature)}", "1", cooldown, When.NotExists)) return;
 
-        log.LogInformation(
-            "Arbitrage route diagnostics: attempts={Attempts}, successes={Successes}, failures={Failures}, comparableQuotes={ComparableQuotes}, neoBetterQuotes={NeoBetterQuotes}, bestImprovementPercent={BestImprovementPercent}, bestComparison={BestComparison}, attemptsBySource={AttemptsBySource}, failuresByReason={FailuresByReason}",
-            diagnostics.TotalAttempts,
-            diagnostics.TotalSuccesses,
-            diagnostics.TotalFailures,
-            diagnostics.ComparableQuoteCount,
-            diagnostics.NeoBetterQuoteCount,
-            diagnostics.BestImprovementPercent,
-            diagnostics.BestComparison,
-            diagnostics.FormatAttemptsBySource(),
-            diagnostics.FormatFailuresByReason());
+        var lines = new List<string> { "**NeoOnEdge arbitrage monitor**", result.Summary, "" };
+        lines.AddRange(opportunities.Select((x, i) =>
+            $"#{i + 1} {wax.FormatAsset(x.Plan.Legs[0].AmountIn)} → {wax.FormatAsset(x.Received)} (+{wax.FormatAsset(x.Profit)}) via {Describe(x.Plan.Legs[0].Path)}"));
+        await SendDiscordAsync(string.Join('\n', lines), ct);
+    }
 
-        foreach (var sample in diagnostics.Samples)
+    private async Task PostHeartbeatAsync(AppSettings cfg, bool executing, ScanStats stats, CancellationToken ct)
+    {
+        var minutes = Math.Clamp(cfg.ArbitrageNoOpportunityHeartbeatMinutes, 0, 10_080);
+        if (minutes == 0 || !await cache.StringSetAsync("arbitrage:discord:no-opportunity-heartbeat", "1", TimeSpan.FromMinutes(minutes), When.NotExists)) return;
+        await SendDiscordAsync(
+            "**NeoOnEdge arbitrage monitor**\n" +
+            $"No profitable round trip right now ({stats.Candidates} candidates, {stats.Rejected} failed simulation). " +
+            $"Automatic execution is {(executing ? "enabled" : "disabled")}.", ct);
+    }
+
+    private async Task SendDiscordAsync(string content, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(settings.Value.ArbitrageDiscordWebhookUrl)) return;
+        if (content.Length > 1_900) content = content[..1_850] + "\n…truncated";
+        try
         {
-            log.LogInformation(
-                "Arbitrage route rejection sample: source={Source}, phase={Phase}, input={Input}, output={Output}, inputRaw={InputRaw}, inputAmount={InputAmount}, reason={Reason}, readAlcorCache={ReadAlcorCache}",
-                sample.Source,
-                sample.Phase,
-                sample.Input,
-                sample.Output,
-                sample.InputRaw,
-                FormatTokenAmount(ToTokenAmount(sample.InputRaw, sample.InputPrecision), sample.InputPrecision),
-                sample.Reason,
-                sample.ReadAlcorCache);
+            using var http = httpFactory.CreateClient();
+            using var response = await http.PostAsJsonAsync(
+                settings.Value.ArbitrageDiscordWebhookUrl, new { username = "NeoOnEdge Arbitrage Monitor", content }, ct);
+            if (!response.IsSuccessStatusCode) log.LogWarning("Discord webhook returned HTTP {StatusCode}", (int)response.StatusCode);
+        }
+        catch (HttpRequestException ex)
+        {
+            log.LogWarning(ex, "Discord webhook could not be reached");
         }
     }
 
-    private static IReadOnlyList<decimal> GetProbeAmounts(AppSettings cfg)
-    {
-        decimal maxWax = Math.Clamp(cfg.ArbitrageMaxInputWax, 0.00000001m, 100m);
-        var configured = cfg.ArbitrageProbeWaxAmounts
+    private static long[] ProbeAmounts(AppSettings cfg, long maxRaw)
+        => cfg.ArbitrageProbeWaxAmounts
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(x => decimal.TryParse(x, NumberStyles.Number, CultureInfo.InvariantCulture, out var amount) ? amount : 0)
-            .Where(x => x > 0 && x <= maxWax)
+            .Select(x => decimal.TryParse(x, NumberStyles.Number, CultureInfo.InvariantCulture, out var amount) ? ToRaw(amount) : 0)
+            .Where(x => x > 0 && x < maxRaw)
+            .Append(maxRaw)
             .Distinct()
-            .OrderBy(x => x)
+            .Order()
             .ToArray();
 
-        return configured.Length > 0 ? configured : [maxWax];
+    private static long Profit(RoutePlan plan) => plan.NetOut - plan.Legs[0].AmountIn;
+
+    private static long RequiredProfit(AppSettings cfg, long amount)
+        => Math.Max(1, Math.Max(ToRaw(cfg.ArbitrageMinProfitWax), (long)(amount * cfg.ArbitrageMinProfitPercent / 100m)));
+
+    private static long ToRaw(decimal wax) => (long)Math.Floor(Math.Clamp(wax, 0, 1_000_000_000m) * 100_000_000m);
+
+    private static string Describe(RoutePath path)
+        => path.Hops[0].From.Symbol + string.Concat(path.Hops.Select(hop => $" → {hop.To.Symbol} ({NeoRouteQuoteService.SourceLabel(hop.Pool.Src)} {hop.Pool.PairId})"));
+
+    private static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..16].ToLowerInvariant();
+
+    private sealed record Opportunity(RoutePlan Plan, long MinimumReturn, long Received)
+    {
+        public long Profit => Received - Plan.Legs[0].AmountIn;
     }
 
-    private static decimal ParseRouteAmount(string? value)
+    private sealed record ExecutionResult(bool Executed, string Summary);
+
+    private sealed class ScanStats
     {
-        if (string.IsNullOrWhiteSpace(value))
-            return 0;
-
-        var amount = value.Trim();
-        int space = amount.IndexOf(' ');
-        if (space > 0)
-            amount = amount[..space];
-
-        return decimal.TryParse(amount, NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed)
-            ? parsed
-            : 0;
+        public int Candidates, Lookups, Rejected, Compared, NeoBetter;
+        public decimal BestImprovement;
+        public string? BestComparison;
     }
-
-    private static long? ToRawAmount(decimal amount, int precision)
-    {
-        decimal scale = Pow10(precision);
-        decimal raw = decimal.Floor(amount * scale);
-        if (raw <= 0 || raw > long.MaxValue)
-            return null;
-
-        return (long)raw;
-    }
-
-    private static decimal Pow10(int precision)
-    {
-        precision = Math.Clamp(precision, 0, 18);
-        decimal result = 1m;
-        for (int i = 0; i < precision; i++)
-            result *= 10m;
-        return result;
-    }
-
-    private static decimal ToTokenAmount(long rawAmount, int precision)
-        => rawAmount / Pow10(precision);
-
-    private static string FormatTokenAmount(decimal value, int precision)
-        => value.ToString($"F{Math.Clamp(precision, 0, 18)}", CultureInfo.InvariantCulture);
-
-    private static int EffectiveArbitrageMaxHops(AppSettings cfg)
-        => Math.Clamp(cfg.ArbitrageMaxHops, 1, MaxArbitrageHops);
-
-    private static bool IsMeaningfullyBetter(decimal candidate, decimal baseline)
-        => baseline <= 0 || candidate >= baseline * (1 + MinSplitImprovementPercent / 100m);
-
-    private static string FormatSplitSteps(IReadOnlyList<RouteLeg> legs)
-        => string.Join(" + ", legs.Select(leg =>
-            $"{FormatWax(leg.InputAmount)} via {leg.Source} => {FormatWax(leg.OutputAmount)} ({leg.Steps})"));
-
-    private static string FormatRouteForDiscord(RouteQuote route)
-    {
-        if (route.Source.Equals("Split", StringComparison.OrdinalIgnoreCase))
-            return $"Split, {route.Legs.Count} leg(s), {route.Steps}";
-
-        return $"{route.Source}, {route.Hops} hop(s), {route.Steps}";
-    }
-
-    private static bool IsWaxToken(TokenCatalogItem token)
-        => token.Symbol.Equals("WAX", StringComparison.OrdinalIgnoreCase) &&
-           token.Contract.Equals("eosio.token", StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsAlertSafeOpportunity(ArbitrageOpportunity opportunity)
-    {
-        if (opportunity.ProfitPercent <= 0 || opportunity.ProfitPercent > MaxReasonableDryRunProfitPercent)
-            return false;
-
-        if (opportunity.FinalWax <= 0 || opportunity.InputWax <= 0)
-            return false;
-
-        var maxFinalWax = opportunity.InputWax * (1 + MaxReasonableDryRunProfitPercent / 100m);
-        return opportunity.FinalWax <= maxFinalWax;
-    }
-
-    private static bool IsDirectExecutableRoute(RouteQuote route)
-        => !route.Source.Equals("Split", StringComparison.OrdinalIgnoreCase) &&
-           !string.IsNullOrWhiteSpace(route.Contract) &&
-           !string.IsNullOrWhiteSpace(route.Memo);
-
-    private static bool IsAutoExecutableRoute(RouteQuote route)
-        => IsDirectExecutableRoute(route);
-
-    private static string FormatWax(decimal value)
-        => value.ToString("0.########", CultureInfo.InvariantCulture);
-
-    private static string SourceLabel(string src) => src switch
-    {
-        "a2" => "Alcor v2",
-        "ad" => "Alcor order book",
-        "d" => "Defibox",
-        "t" => "Taco",
-        "a" => "ADEX",
-        "n" => "NeftyBlocks",
-        "wf" => "WaxFusion",
-        _ => src.ToUpperInvariant()
-    };
-
-    private static string Hash(string value)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..16].ToLowerInvariant();
-
-    private sealed record RouteQuote(
-        string Source,
-        decimal OutputAmount,
-        long OutputRaw,
-        string OutputDisplay,
-        string Memo,
-        string Contract,
-        int Hops,
-        string Steps,
-        IReadOnlyList<RouteLeg> Legs);
-
-    private sealed record RouteLeg(
-        string Source,
-        long InputRaw,
-        decimal InputAmount,
-        decimal OutputAmount,
-        int Hops,
-        string Steps,
-        string Contract,
-        string Memo);
-
-    private sealed record QuoteCandidateSet(IReadOnlyList<RouteQuote> Routes, int LookupCount);
-
-    private sealed record SplitQuoteResult(RouteQuote? Route, int LookupCount);
-
-    private sealed record ExecutionPlan(RouteQuote BuyRoute, RouteQuote SellRoute, double Slippage);
-
-    private sealed record ExecutionAttemptResult(bool Attempted, bool Executed, string Summary);
-
-    private sealed class ArbitrageRouteDiagnostics
-    {
-        private const int MaxSamples = 20;
-        private readonly Dictionary<string, int> attemptsBySource = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, int> successesBySource = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, int> failuresByReason = new(StringComparer.OrdinalIgnoreCase);
-        private readonly List<RouteFailureSample> samples = [];
-
-        public int TotalAttempts => attemptsBySource.Values.Sum();
-        public int TotalSuccesses => successesBySource.Values.Sum();
-        public int TotalFailures => failuresByReason.Values.Sum();
-        public int ComparableQuoteCount { get; private set; }
-        public int NeoBetterQuoteCount { get; private set; }
-        public decimal BestImprovementPercent { get; private set; }
-        public string? BestComparison { get; private set; }
-        public IReadOnlyList<RouteFailureSample> Samples => samples;
-
-        public void RecordAttempt(string source)
-            => Increment(attemptsBySource, source);
-
-        public void RecordSuccess(string source)
-            => Increment(successesBySource, source);
-
-        public void RecordQuoteComparison(
-            string candidateSource,
-            string input,
-            string output,
-            long inputRaw,
-            decimal candidateOutput,
-            decimal alcorOutput)
-        {
-            if (candidateOutput <= 0 || alcorOutput <= 0)
-                return;
-
-            ComparableQuoteCount++;
-            var improvementPercent = (candidateOutput - alcorOutput) / alcorOutput * 100m;
-            if (improvementPercent <= 0)
-                return;
-
-            NeoBetterQuoteCount++;
-            if (BestComparison is not null && improvementPercent <= BestImprovementPercent)
-                return;
-
-            BestImprovementPercent = improvementPercent;
-            BestComparison = $"{candidateSource}: {input}->{output}, inputRaw={inputRaw}, improvement={improvementPercent:0.####}%";
-        }
-
-        public void RecordFailure(
-            string source,
-            string reason,
-            string input,
-            string output,
-            long inputRaw,
-            int inputPrecision,
-            bool readAlcorCache,
-            string phase)
-        {
-            Increment(failuresByReason, $"{source}: {reason}");
-            if (samples.Count >= MaxSamples)
-                return;
-
-            samples.Add(new RouteFailureSample(
-                source,
-                phase,
-                input,
-                output,
-                inputRaw,
-                inputPrecision,
-                readAlcorCache,
-                reason));
-        }
-
-        public string FormatAttemptsBySource()
-            => FormatCounts(attemptsBySource);
-
-        public string FormatFailuresByReason()
-            => FormatCounts(failuresByReason);
-
-        private static void Increment(Dictionary<string, int> counts, string key)
-        {
-            counts.TryGetValue(key, out var current);
-            counts[key] = current + 1;
-        }
-
-        private static string FormatCounts(IReadOnlyDictionary<string, int> counts)
-            => counts.Count == 0
-                ? "none"
-                : string.Join("; ", counts
-                    .OrderByDescending(x => x.Value)
-                    .ThenBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
-                    .Select(x => $"{x.Key}={x.Value}"));
-    }
-
-    private sealed record RouteFailureSample(
-        string Source,
-        string Phase,
-        string Input,
-        string Output,
-        long InputRaw,
-        int InputPrecision,
-        bool ReadAlcorCache,
-        string Reason);
-
-    private sealed record ArbitrageOpportunity(
-        TokenCatalogItem Token,
-        decimal InputWax,
-        decimal FinalWax,
-        decimal ProfitWax,
-        decimal ProfitPercent,
-        RouteQuote BuyRoute,
-        RouteQuote SellRoute);
 }

@@ -137,7 +137,7 @@ public sealed class PortfolioController(AppDbContext db) : ControllerBase
         string TrxId,
         string Src,
         string PairId,
-        string Account,
+        string Maker,
         decimal AmountIn,
         decimal AmountOut,
         string CodeIn,

@@ -1,60 +1,6 @@
 import { cn } from '../../lib/utils'
+import type { RouteStep } from '../../lib/routes'
 import { useState } from 'react'
-
-export type RouteStep = {
-  id: string
-  source: string
-  label: string
-  fromSymbol?: string
-  fromContract?: string
-  fromLogoUrl?: string | null
-  toSymbol?: string
-  toContract?: string
-  toLogoUrl?: string | null
-}
-
-const SOURCE_LABELS: Record<string, string> = {
-  a2: 'Alcor v2',
-  ad: 'Alcor order book',
-  d: 'Defibox',
-  t: 'Taco',
-  a: 'ADEX',
-  n: 'NeftyBlocks',
-  wf: 'WaxFusion',
-}
-
-export function sourceLabel(source: string) {
-  return SOURCE_LABELS[source] ?? source.toUpperCase()
-}
-
-export function parseRouteSteps(route: string | undefined): RouteStep[] {
-  if (!route) return []
-
-  return route
-    .split('-')
-    .map(part => part.trim())
-    .filter(Boolean)
-    .map((part, index) => {
-      const [id = part, source = ''] = part.split('@')
-      return {
-        id,
-        source,
-        label: source ? `${sourceLabel(source)} pool ${id}` : `Step ${index + 1}`,
-      }
-    })
-}
-
-export function routeFromMemo(memo: string | undefined) {
-  if (!memo) return ''
-  const [, route = ''] = memo.split('|')
-  return route
-}
-
-export function routeMinFromMemo(memo: string | undefined) {
-  if (!memo) return ''
-  const [, min = ''] = memo.split(',')
-  return min
-}
 
 export function RouteSummary({
   contract,
@@ -65,7 +11,6 @@ export function RouteSummary({
   feeDetail,
   priceImpact,
   steps,
-  hops,
   receiver,
   className,
 }: {
@@ -77,17 +22,14 @@ export function RouteSummary({
   feeDetail?: string
   priceImpact?: string
   steps: RouteStep[]
-  hops: number
   receiver?: string
   className?: string
 }) {
-  const normalizedHops = Math.max(hops, steps.length)
-
   return (
     <div className={cn('grid gap-4 rounded-lg border border-zinc-800 bg-zinc-900/70 p-4', className)}>
       <div className="grid gap-3 sm:grid-cols-4">
         <SummaryMetric label="Destination" value={contract} />
-        <SummaryMetric label="Hops" value={normalizedHops > 0 ? String(normalizedHops) : '-'} />
+        <SummaryMetric label="Pools used" value={steps.length > 0 ? String(steps.length) : '-'} />
         <SummaryMetric label="Minimum received" value={minReceived || '-'} />
         <SummaryMetric label="Fees" value={fee || '-'} />
       </div>
@@ -95,7 +37,7 @@ export function RouteSummary({
       {(feeDetail || priceImpact) && (
         <div className="grid gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-xs text-zinc-400 sm:grid-cols-2">
           {feeDetail && <span>{feeDetail}</span>}
-          {priceImpact && <span>Price impact: {priceImpact}</span>}
+          {priceImpact && <span>Price impact: {priceImpact}%</span>}
         </div>
       )}
 
@@ -137,7 +79,7 @@ export function RouteSummary({
 
       <details className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
         <summary className="cursor-pointer text-xs font-semibold text-zinc-400">Advanced memo</summary>
-        <code className="mt-3 block break-all text-xs text-zinc-400">{memo || '-'}</code>
+        <code className="mt-3 block whitespace-pre-wrap break-all text-xs text-zinc-400">{memo || '-'}</code>
       </details>
     </div>
   )

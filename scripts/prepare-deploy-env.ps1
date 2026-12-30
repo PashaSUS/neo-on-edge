@@ -362,14 +362,14 @@ SHIP_RECONNECT_DELAY_SECONDS=$(Get-ConfiguredValue $values "SHIP_RECONNECT_DELAY
 START_BLOCK=$(Get-ConfiguredValue $values "START_BLOCK" "0")
 REPLAY_ENABLED=$(Get-ConfiguredValue $values "REPLAY_ENABLED" "true")
 CONTRACT_ACCOUNT=$contractAccount
-NEO_ROUTE_FEE_BPS=$(Get-ConfiguredValue $values "NEO_ROUTE_FEE_BPS" "30")
+NEO_ROUTE_FEE_BPS=$(Get-ConfiguredValue $values "NEO_ROUTE_FEE_BPS" "50")
 
 # -- API ----------------------------------------------------------------------
 ADMIN_SECRET=$adminSecret
 ALLOWED_ORIGINS=$allowedOrigins
 ALCOR_ENDPOINT=$(Get-ConfiguredValue $values "ALCOR_ENDPOINT" "https://wax.alcor.exchange")
 WAX_RPC_ENDPOINT=$(Get-ConfiguredValue $values "WAX_RPC_ENDPOINT" "https://wax.greymass.com")
-WAX_RPC_ENDPOINTS=$(Get-ConfiguredValue $values "WAX_RPC_ENDPOINTS" "")
+WAX_RPC_ENDPOINTS=$(Get-ConfiguredValue $values "WAX_RPC_ENDPOINTS" "https://api.waxsweden.org,https://wax.api.eosnation.io,https://wax.eosphere.io")
 DATA_RETENTION_DAYS=$(Get-ConfiguredValue $values "DATA_RETENTION_DAYS" "30")
 DATA_RETENTION_CLEANUP_INTERVAL_HOURS=$(Get-ConfiguredValue $values "DATA_RETENTION_CLEANUP_INTERVAL_HOURS" "6")
 SEQ_ENABLED=$(Get-ConfiguredValue $values "SEQ_ENABLED" "false")
@@ -382,8 +382,7 @@ ARBITRAGE_DISCORD_WEBHOOK_URL=$discordWebhook
 ARBITRAGE_SCAN_INTERVAL_SECONDS=$(Get-ConfiguredValue $values "ARBITRAGE_SCAN_INTERVAL_SECONDS" "300")
 ARBITRAGE_MAX_INPUT_WAX=$(Get-ConfiguredValue $values "ARBITRAGE_MAX_INPUT_WAX" "100")
 ARBITRAGE_PROBE_WAX_AMOUNTS=$(Get-ConfiguredValue $values "ARBITRAGE_PROBE_WAX_AMOUNTS" "5,10,25,50,100")
-ARBITRAGE_SLIPPAGE=$(Get-ConfiguredValue $values "ARBITRAGE_SLIPPAGE" "2")
-ARBITRAGE_MAX_HOPS=$(Get-ConfiguredValue $values "ARBITRAGE_MAX_HOPS" "6")
+ARBITRAGE_MAX_HOPS=$(Get-ConfiguredValue $values "ARBITRAGE_MAX_HOPS" "4")
 ARBITRAGE_MAX_TOKENS_PER_SCAN=$(Get-ConfiguredValue $values "ARBITRAGE_MAX_TOKENS_PER_SCAN" "150")
 ARBITRAGE_MIN_PROFIT_PERCENT=$(Get-ConfiguredValue $values "ARBITRAGE_MIN_PROFIT_PERCENT" "0.1")
 ARBITRAGE_MIN_PROFIT_WAX=$(Get-ConfiguredValue $values "ARBITRAGE_MIN_PROFIT_WAX" "0.01")
@@ -397,9 +396,7 @@ ARBITRAGE_PERMISSION=$arbitragePermission
 ARBITRAGE_PRIVATE_KEY=$arbitragePrivateKey
 ARBITRAGE_EXECUTOR_SECRET=$executorSecret
 ARBITRAGE_MAX_EXECUTION_WAX=$(Get-ConfiguredValue $values "ARBITRAGE_MAX_EXECUTION_WAX" "5")
-ARBITRAGE_EXECUTION_SLIPPAGE=$(Get-ConfiguredValue $values "ARBITRAGE_EXECUTION_SLIPPAGE" "3")
 ARBITRAGE_EXECUTION_COOLDOWN_MINUTES=$(Get-ConfiguredValue $values "ARBITRAGE_EXECUTION_COOLDOWN_MINUTES" "30")
-ARBITRAGE_BALANCE_WAIT_SECONDS=$(Get-ConfiguredValue $values "ARBITRAGE_BALANCE_WAIT_SECONDS" "30")
 "@
 
 Set-Content -Path $envPath -Value $envText -Encoding ASCII

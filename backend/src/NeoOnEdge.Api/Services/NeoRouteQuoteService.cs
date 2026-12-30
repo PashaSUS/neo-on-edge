@@ -1,357 +1,145 @@
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
+using System.Globalization;
+using NeoOnEdge.Api.Services.Routing;
 using NeoOnEdge.Core.Configuration;
+using Microsoft.Extensions.Options;
 
 namespace NeoOnEdge.Api.Services;
 
-public sealed class NeoRouteQuoteService(
-    NeoRoutePathFinder pathFinder,
-    NeoRouteQuoteSimulator simulator,
-    NeoRouteResultFactory resultFactory,
-    IOptions<AppSettings> settings,
-    ILogger<NeoRouteQuoteService> log)
+/// <summary>Turns engine plans into the quotes and transfer memos that the API returns.</summary>
+public sealed class NeoRouteQuoteService(RouteEngine engine, IOptions<AppSettings> settings)
 {
-    private const int MaxSplitLegs = 4;
-    private const int MaxSplitCandidatePaths = 8;
-    private const int SplitPercentStep = 1;
-    private const decimal MaxSplitDirectImprovementMultiplier = 1.75m;
-    private const decimal MaxDirectNeoAlcorImprovementMultiplier = 2m;
-
-    public Task<NeoRouteResult?> GetRouteAsync(
-        string input,
-        string output,
-        long amount,
-        string receiver,
-        int inputPrecision,
-        int outputPrecision,
-        double slippage,
-        CancellationToken ct = default,
-        bool readAlcorCache = true)
-        => GetRouteAsync(
-            input,
-            output,
-            amount,
-            receiver,
-            inputPrecision,
-            outputPrecision,
-            slippage,
-            Math.Max(1, settings.Value.NeoRouteMaxHops),
-            settings.Value.ContractAccount,
-            ct,
-            readAlcorCache);
-
-    public async Task<NeoRouteResult?> GetRouteAsync(
-        string input,
-        string output,
-        long amount,
-        string receiver,
-        int inputPrecision,
-        int outputPrecision,
-        double slippage,
-        int maxHops,
-        string contractAccount,
-        CancellationToken ct = default,
-        bool readAlcorCache = true)
-        => (await GetRouteQuoteAsync(
-            input,
-            output,
-            amount,
-            receiver,
-            inputPrecision,
-            outputPrecision,
-            slippage,
-            maxHops,
-            contractAccount,
-            ct,
-            readAlcorCache)).Route;
-
-    public async Task<NeoRouteQuote> GetRouteQuoteAsync(
-        string input,
-        string output,
-        long amount,
-        string receiver,
-        int inputPrecision,
-        int outputPrecision,
-        double slippage,
-        int maxHops,
-        string contractAccount,
-        CancellationToken ct = default,
-        bool readAlcorCache = true)
+    /// <param name="amount">Raw input, scaled by <paramref name="inputPrecision"/>.</param>
+    public async Task<SwapRouteQuote> GetQuoteAsync(
+        string inputId, string outputId, long amount, int? inputPrecision, string receiver, decimal slippagePercent, int maxHops, CancellationToken ct)
     {
-        string codeIn = NeoRouteQuoteSupport.ParseCode(input);
-        string codeOut = NeoRouteQuoteSupport.ParseCode(output);
+        inputId = NormalizeId(inputId);
+        outputId = NormalizeId(outputId);
+        await engine.WaitUntilReadyAsync(ct);
 
-        try
+        // The chain decides the precision. A caller with an outdated one still gets a quote for the amount it meant.
+        if (engine.FindToken(inputId) is { } known && inputPrecision is { } claimed && claimed != known.Precision)
         {
-            int neoFeeBps = Math.Clamp(settings.Value.NeoRouteFeeBps, 0, 100);
-            int boundedMaxHops = Math.Clamp(maxHops, 1, Math.Max(1, settings.Value.NeoRouteMaxHops));
-            decimal amountDecimals = amount / NeoRouteQuoteSupport.Pow10(inputPrecision);
-            var search = await pathFinder.FindCandidatePathsAsync(
-                codeIn,
-                codeOut,
-                amount,
-                inputPrecision,
-                amountDecimals,
-                neoFeeBps,
-                boundedMaxHops,
-                1,
-                input,
-                output,
-                slippage,
-                contractAccount,
-                ct,
-                readAlcorCache);
-            var bestPath = search.Paths.FirstOrDefault();
-
-            if (bestPath is null)
-                return new NeoRouteQuote(null, search.Reason ?? "No executable NeoOnEdge route found.");
-
-            var liveAlcorReference = NeoRouteQuoteSupport.FindLiveAlcorReferencePath(search.Paths);
-            if (NeoRouteQuoteSupport.IsSuspiciousComparedToLiveAlcor(bestPath, liveAlcorReference, MaxDirectNeoAlcorImprovementMultiplier))
-            {
-                log.LogWarning(
-                    "Rejected suspicious Neo quote: input={Input} output={Output} neoOut={NeoOut} alcorOut={AlcorOut} multiplier={Multiplier}",
-                    input,
-                    output,
-                    bestPath.NetOut,
-                    liveAlcorReference!.NetOut,
-                    bestPath.NetOut / liveAlcorReference.NetOut);
-                return new NeoRouteQuote(null, "NeoOnEdge route was rejected by the safety guardrail versus live Alcor.");
-            }
-
-            return new NeoRouteQuote(
-                resultFactory.BuildRouteResult(bestPath, output, receiver, outputPrecision, slippage, contractAccount, neoFeeBps, codeIn, codeOut),
-                null);
+            var scaled = amount * Pow10(known.Precision) / Pow10(claimed);
+            if (scaled is < 1 or > long.MaxValue) return Empty("The amount is outside this token's range.");
+            amount = (long)scaled;
         }
-        catch (Exception ex)
+
+        var result = await engine.CompareAsync(inputId, outputId, amount, maxHops, verify: true, ct);
+        if (result.Input is not { } input || result.Output is not { } output) return Empty(result.NeoReason);
+
+        var alcor = result.Alcor is { } a ? BuildAlcor(a) : null;
+        var neo = result.Neo is { } n ? BuildNeo(n) : null;
+        var split = result.Split is { } s ? BuildSplit(s) : null;
+        var best = new[] { ("alcor", result.Alcor?.NetOut ?? 0), ("neo", result.Neo?.NetOut ?? 0), ("split", result.Split?.NetOut ?? 0) }
+            .MaxBy(x => x.Item2);
+        return new SwapRouteQuote(
+            alcor, neo, split, result.NeoReason, result.SplitReason, best.Item2 > 0 ? best.Item1 : "none", input.Precision, output.Precision);
+
+        long Minimum(long netOut) => Math.Max(1, (long)Math.Floor(netOut * (1 - Math.Clamp(slippagePercent, 0, 50) / 100m)));
+
+        AlcorQuote BuildAlcor(RoutePlan plan)
         {
-            log.LogDebug(ex, "Neo route quote failed for {Input}->{Output}", input, output);
-            return new NeoRouteQuote(null, "NeoOnEdge route quote failed.");
+            var leg = plan.Legs[0];
+            var minimum = Minimum(plan.NetOut);
+            var fees = PoolFees(leg);
+            return new AlcorQuote(
+                leg.Path.Hops.Select(hop => int.Parse(hop.Pool.PairId, CultureInfo.InvariantCulture)).ToArray(),
+                engine.BuildMemo(leg, output, minimum, receiver), receiver, input.Format(amount), output.Format(plan.NetOut), output.Format(minimum),
+                input.Format(amount), PriceImpact(leg), fees, 0, fees, Steps(leg), [], plan.Verified);
+        }
+
+        NeoRouteResult BuildNeo(RoutePlan plan)
+        {
+            var leg = plan.Legs[0];
+            var minimum = Minimum(plan.NetOut);
+            var first = leg.Path.Hops[0].Pool;
+            var fees = PoolFees(leg);
+            return new NeoRouteResult(
+                first.Src, first.PairId, output.Format(plan.NetOut), output.Format(minimum), engine.BuildMemo(leg, output, minimum, receiver),
+                receiver, leg.Contract, engine.FeeBps, fees, fees + engine.FeeBps, output.Format(leg.GrossOut - leg.NetOut), PriceImpact(leg), Steps(leg), plan.Verified);
+        }
+
+        NeoSplitRouteResult BuildSplit(RoutePlan plan)
+        {
+            var legs = plan.Legs.Select(leg =>
+            {
+                var minimum = Minimum(leg.NetOut);
+                var protocol = leg.Contract == settings.Value.ContractAccount ? engine.FeeBps : 0;
+                var fees = PoolFees(leg);
+                return (Minimum: minimum, Result: new NeoSplitRouteLeg(
+                    protocol > 0 ? "neo" : "alcor",
+                    string.Join(" + ", leg.Path.Hops.Select(hop => SourceLabel(hop.Pool.Src)).Distinct()),
+                    leg.Contract, receiver, engine.BuildMemo(leg, output, minimum, receiver), leg.AmountIn, input.Format(leg.AmountIn),
+                    output.Format(leg.NetOut), output.Format(minimum), leg.Path.Hops.Length, Steps(leg), protocol, fees, fees + protocol,
+                    output.Format(leg.GrossOut - leg.NetOut)));
+            }).ToArray();
+            var weightedFee = legs.Sum(leg => (decimal)leg.Result.InputRaw / amount * leg.Result.TotalFeeBps);
+            return new NeoSplitRouteResult(
+                output.Format(plan.NetOut), output.Format(legs.Sum(leg => leg.Minimum)), receiver, legs.Select(leg => leg.Result).ToArray(),
+                (int)Math.Round(weightedFee), "multi-action", plan.Verified);
         }
     }
 
-    public async Task<NeoSplitRouteResult?> GetSplitRouteAsync(
-        string input,
-        string output,
-        long amount,
-        string receiver,
-        int inputPrecision,
-        int outputPrecision,
-        double slippage,
-        int maxHops,
-        string contractAccount,
-        CancellationToken ct = default,
-        bool readAlcorCache = true)
-        => (await GetSplitRouteQuoteAsync(
-            input,
-            output,
-            amount,
-            receiver,
-            inputPrecision,
-            outputPrecision,
-            slippage,
-            maxHops,
-            contractAccount,
-            ct,
-            readAlcorCache)).Route;
-
-    public async Task<NeoSplitRouteQuote> GetSplitRouteQuoteAsync(
-        string input,
-        string output,
-        long amount,
-        string receiver,
-        int inputPrecision,
-        int outputPrecision,
-        double slippage,
-        int maxHops,
-        string contractAccount,
-        CancellationToken ct = default,
-        bool readAlcorCache = true)
+    public static string SourceLabel(string src) => src switch
     {
-        if (amount <= 1)
-            return new NeoSplitRouteQuote(null, "Input amount is too small to split.");
+        "a2" => "Alcor",
+        "d" => "Defibox",
+        "t" => "Taco",
+        "n" => "NeftyBlocks",
+        _ => src.ToUpperInvariant()
+    };
 
-        string codeIn = NeoRouteQuoteSupport.ParseCode(input);
-        string codeOut = NeoRouteQuoteSupport.ParseCode(output);
+    private static SwapRouteQuote Empty(string? reason) => new(null, null, null, reason, reason, "none", null, null);
 
-        try
-        {
-            int neoFeeBps = Math.Clamp(settings.Value.NeoRouteFeeBps, 0, 100);
-            int boundedMaxHops = Math.Clamp(maxHops, 1, Math.Max(1, settings.Value.NeoRouteMaxHops));
-            decimal amountDecimals = amount / NeoRouteQuoteSupport.Pow10(inputPrecision);
-            var search = await pathFinder.FindCandidatePathsAsync(
-                codeIn,
-                codeOut,
-                amount,
-                inputPrecision,
-                amountDecimals,
-                neoFeeBps,
-                boundedMaxHops,
-                MaxSplitCandidatePaths,
-                input,
-                output,
-                slippage,
-                contractAccount,
-                ct,
-                readAlcorCache);
-            var candidates = search.Paths
-                .GroupBy(NeoRouteQuoteSupport.PathKey, StringComparer.OrdinalIgnoreCase)
-                .Select(group => group.First())
-                .Take(MaxSplitCandidatePaths)
-                .ToArray();
+    private static int PoolFees(PlannedLeg leg) => (int)Math.Round(leg.Path.Hops.Sum(hop => hop.Pool.FeeBps));
 
-            if (candidates.Length < 2)
-                return new NeoSplitRouteQuote(null, candidates.Length == 0
-                    ? search.Reason ?? "No executable NeoOnEdge route found."
-                    : $"Split needs at least 2 executable NeoOnEdge paths; found {candidates.Length}.");
+    private static NeoRouteStep[] Steps(PlannedLeg leg)
+        => leg.Path.Hops.Select(hop => new NeoRouteStep(hop.Pool.Src, hop.Pool.PairId, hop.From.Symbol, hop.To.Symbol, hop.From.Id, hop.To.Id)).ToArray();
 
-            var bestDirectNetOut = candidates[0].NetOut;
-            SplitAllocation? best = null;
+    /// <summary>How far the average price is below the price for a tiny trade, in percent, without fees.</summary>
+    private static string PriceImpact(PlannedLeg leg)
+    {
+        var spot = leg.Path.Hops.Aggregate(1d, (rate, hop) => rate * hop.Pool.SpotRate(hop.AToB));
+        var ideal = leg.AmountIn * spot;
+        var impact = ideal > 0 ? Math.Clamp((1 - leg.GrossOut / ideal) * 100, 0, 100) : 0;
+        return impact.ToString("0.##", CultureInfo.InvariantCulture);
+    }
 
-            for (int i = 0; i < candidates.Length - 1; i++)
-            {
-                for (int j = i + 1; j < candidates.Length; j++)
-                {
-                    if (!NeoRouteQuoteSupport.PathsAreDisjoint(candidates[i], candidates[j]))
-                        continue;
+    private static string NormalizeId(string id)
+    {
+        id = id.Trim();
+        var dash = id.IndexOf('-');
+        return dash > 0 ? id[..dash].ToLowerInvariant() + id[dash..] : id.ToLowerInvariant();
+    }
 
-                    for (int firstPercent = SplitPercentStep; firstPercent <= 100 - SplitPercentStep; firstPercent += SplitPercentStep)
-                    {
-                        var firstRaw = amount * firstPercent / 100;
-                        var secondRaw = amount - firstRaw;
-                        var allocation = simulator.EvaluateSplitAllocation(
-                            [candidates[i], candidates[j]],
-                            [firstRaw, secondRaw],
-                            inputPrecision,
-                            neoFeeBps,
-                            codeIn);
-
-                        if (allocation is not null && (best is null || allocation.NetOut > best.NetOut))
-                            best = allocation;
-                    }
-                }
-            }
-
-            if (MaxSplitLegs >= 3 && candidates.Length >= 3)
-            {
-                for (int i = 0; i < candidates.Length - 2; i++)
-                {
-                    for (int j = i + 1; j < candidates.Length - 1; j++)
-                    {
-                        for (int k = j + 1; k < candidates.Length; k++)
-                        {
-                            if (!NeoRouteQuoteSupport.PathsAreDisjoint(candidates[i], candidates[j], candidates[k]))
-                                continue;
-
-                            for (int firstPercent = SplitPercentStep; firstPercent <= 100 - (2 * SplitPercentStep); firstPercent += SplitPercentStep)
-                            {
-                                for (int secondPercent = SplitPercentStep; secondPercent <= 100 - firstPercent - SplitPercentStep; secondPercent += SplitPercentStep)
-                                {
-                                    var firstRaw = amount * firstPercent / 100;
-                                    var secondRaw = amount * secondPercent / 100;
-                                    var thirdRaw = amount - firstRaw - secondRaw;
-                                    var allocation = simulator.EvaluateSplitAllocation(
-                                        [candidates[i], candidates[j], candidates[k]],
-                                        [firstRaw, secondRaw, thirdRaw],
-                                        inputPrecision,
-                                        neoFeeBps,
-                                        codeIn);
-
-                                    if (allocation is not null && (best is null || allocation.NetOut > best.NetOut))
-                                        best = allocation;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (best is null)
-                return new NeoSplitRouteQuote(null, "Candidate paths overlap or fail split-size liquidity caps.");
-
-            if (bestDirectNetOut > 0 && best.NetOut > bestDirectNetOut * MaxSplitDirectImprovementMultiplier)
-            {
-                log.LogWarning(
-                    "Rejected suspicious Neo split quote: input={Input} output={Output} splitOut={SplitOut} directOut={DirectOut} multiplier={Multiplier}",
-                    input,
-                    output,
-                    best.NetOut,
-                    bestDirectNetOut,
-                    best.NetOut / bestDirectNetOut);
-                return new NeoSplitRouteQuote(null, "Split quote was rejected by the safety guardrail versus direct NeoOnEdge.");
-            }
-
-            var liveAlcorReference = NeoRouteQuoteSupport.FindLiveAlcorReferencePath(search.Paths);
-            if (liveAlcorReference is not null &&
-                best.NetOut > liveAlcorReference.NetOut * MaxDirectNeoAlcorImprovementMultiplier)
-            {
-                log.LogWarning(
-                    "Rejected suspicious Neo split quote versus Alcor: input={Input} output={Output} splitOut={SplitOut} alcorOut={AlcorOut} multiplier={Multiplier}",
-                    input,
-                    output,
-                    best.NetOut,
-                    liveAlcorReference.NetOut,
-                    best.NetOut / liveAlcorReference.NetOut);
-                return new NeoSplitRouteQuote(null, "Split quote was rejected by the safety guardrail versus live Alcor.");
-            }
-
-            return new NeoSplitRouteQuote(
-                resultFactory.BuildSplitRouteResult(best, inputPrecision, outputPrecision, slippage, output, receiver, contractAccount, neoFeeBps, codeIn, codeOut, amount),
-                null);
-        }
-        catch (Exception ex)
-        {
-            log.LogDebug(ex, "Neo split route quote failed for {Input}->{Output}", input, output);
-            return new NeoSplitRouteQuote(null, "Neo split quote failed.");
-        }
+    private static decimal Pow10(int exponent)
+    {
+        var result = 1m;
+        for (var i = 0; i < Math.Clamp(exponent, 0, 18); i++) result *= 10;
+        return result;
     }
 }
 
-public sealed record NeoRouteQuote(NeoRouteResult? Route, string? Reason);
+public sealed record SwapRouteQuote(
+    AlcorQuote? Alcor, NeoRouteResult? Neo, NeoSplitRouteResult? Split, string? NeoReason, string? SplitReason, string Best,
+    int? InputPrecision, int? OutputPrecision);
 
-public sealed record NeoSplitRouteQuote(NeoSplitRouteResult? Route, string? Reason);
+/// <summary>Alcor-only route computed from the chain; field names follow Alcor's own router API.</summary>
+public sealed record AlcorQuote(
+    int[] Route, string Memo, string Receiver, string Input, string Output, string MinReceived, string MaxSent, string PriceImpact,
+    int LiquidityProviderFeeBps, int ProtocolFeeBps, int TotalFeeBps, IReadOnlyList<NeoRouteStep> Steps, object[] Swaps, bool Verified);
 
 public sealed record NeoRouteResult(
-    string Src,
-    string PairId,
-    string Output,
-    string MinReceived,
-    string Memo,
-    string Receiver,
-    string ContractAccount,
-    int ProtocolFeeBps,
-    int LiquidityProviderFeeBps,
-    int TotalFeeBps,
-    string EstimatedProtocolFee,
-    IReadOnlyList<NeoRouteStep> Steps);
+    string Src, string PairId, string Output, string MinReceived, string Memo, string Receiver, string ContractAccount,
+    int ProtocolFeeBps, int LiquidityProviderFeeBps, int TotalFeeBps, string EstimatedProtocolFee, string PriceImpact,
+    IReadOnlyList<NeoRouteStep> Steps, bool Verified);
 
 public sealed record NeoSplitRouteResult(
-    string Output,
-    string MinReceived,
-    string Receiver,
-    IReadOnlyList<NeoSplitRouteLeg> Legs,
-    int TotalFeeBps,
-    string Execution);
+    string Output, string MinReceived, string Receiver, IReadOnlyList<NeoSplitRouteLeg> Legs, int TotalFeeBps, string Execution, bool Verified);
 
 public sealed record NeoSplitRouteLeg(
-    string Source,
-    string Label,
-    string Contract,
-    string Receiver,
-    string Memo,
-    long InputRaw,
-    string InputAmount,
-    string Output,
-    string MinReceived,
-    int Hops,
-    IReadOnlyList<NeoRouteStep> Steps,
-    int ProtocolFeeBps,
-    int LiquidityProviderFeeBps,
-    int TotalFeeBps,
+    string Source, string Label, string Contract, string Receiver, string Memo, long InputRaw, string InputAmount, string Output,
+    string MinReceived, int Hops, IReadOnlyList<NeoRouteStep> Steps, int ProtocolFeeBps, int LiquidityProviderFeeBps, int TotalFeeBps,
     string EstimatedProtocolFee);
 
-public sealed record NeoRouteStep(
-    string Src,
-    string PairId,
-    string FromSymbol,
-    string ToSymbol);
+public sealed record NeoRouteStep(string Src, string PairId, string FromSymbol, string ToSymbol, string FromId, string ToId);

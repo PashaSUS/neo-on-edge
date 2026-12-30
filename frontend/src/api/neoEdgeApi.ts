@@ -1,3 +1,4 @@
+import { formatUnits } from '../lib/amounts'
 import { endpointBase } from '../lib/utils'
 
 const BASE = endpointBase(import.meta.env.VITE_API_BASE_URL, '/api')
@@ -23,9 +24,11 @@ export type Trade = {
 export type Market = {
   src: string; pairId: string; tokenA: string; tokenB: string
   volumeA: number; volumeB: number; tradeCount: number; lastTrade: number
+  tokenAId?: string | null; tokenBId?: string | null
 }
 
 export type KlineBar = {
+  src?: string; pairId?: string; duration?: string
   bucketTs: number; open: number; high: number; low: number; close: number
   volumeA: number; volumeB: number; tradeCount: number
 }
@@ -82,10 +85,10 @@ export type AlcorRoute = {
   minReceived: string
   maxSent: string
   priceImpact: string
-  protocolFeeBps?: number
-  liquidityProviderFeeBps?: number
   totalFeeBps?: number
-  pools?: Record<string, { fee: number }>
+  steps?: RouteStepInfo[]
+  verified?: boolean
+  pools?: Record<string, { fee: number; tokenA?: { id: string }; tokenB?: { id: string } }>
   swaps: Array<{
     input: string
     output: string
@@ -97,49 +100,41 @@ export type AlcorRoute = {
   }>
 }
 
-export type NeoRoute = {
+export type RouteStepInfo = {
   src: string
   pairId: string
+  fromSymbol: string
+  toSymbol: string
+  fromId: string
+  toId: string
+}
+
+export type NeoRoute = {
   output: string
   minReceived: string
   memo: string
   receiver: string
   contractAccount: string
-  protocolFeeBps?: number
-  liquidityProviderFeeBps?: number
-  totalFeeBps?: number
-  estimatedProtocolFee?: string
-  steps?: Array<{
-    src: string
-    pairId: string
-    fromSymbol: string
-    toSymbol: string
-  }>
-}
-
-export type SplitRouteStep = {
-  src: string
-  pairId: string
-  fromSymbol: string
-  toSymbol: string
+  protocolFeeBps: number
+  liquidityProviderFeeBps: number
+  totalFeeBps: number
+  estimatedProtocolFee: string
+  priceImpact: string
+  steps: RouteStepInfo[]
+  verified: boolean
 }
 
 export type SplitRouteLeg = {
-  source: 'neo'
+  source: 'neo' | 'alcor'
   label: string
   contract: string
   receiver: string
   memo: string
-  inputRaw: number
   inputAmount: string
   output: string
   minReceived: string
-  hops: number
-  steps: SplitRouteStep[]
-  protocolFeeBps?: number
-  liquidityProviderFeeBps?: number
-  totalFeeBps?: number
-  estimatedProtocolFee?: string
+  steps: RouteStepInfo[]
+  totalFeeBps: number
 }
 
 export type SplitRoute = {
@@ -147,8 +142,8 @@ export type SplitRoute = {
   minReceived: string
   receiver: string
   legs: SplitRouteLeg[]
-  totalFeeBps?: number
-  execution: 'multi-action'
+  totalFeeBps: number
+  verified: boolean
 }
 
 export type SwapRoute = {
@@ -158,36 +153,43 @@ export type SwapRoute = {
   neoReason?: string | null
   splitReason?: string | null
   best: 'alcor' | 'neo' | 'split' | 'none'
+  inputPrecision?: number | null
+  outputPrecision?: number | null
 }
 
 export type RouteRequest = {
   input: string
   output: string
-  amount: number
-  receiver?: string
-  inputPrecision?: number
-  outputPrecision?: number
-  slippage?: number
-  maxHops?: number
-  fresh?: boolean
+  /** Raw units. */
+  amount: bigint
+  receiver: string
+  inputPrecision: number
+  slippage: number
+  maxHops: number
 }
 
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   const r = await fetch(`${BASE}${path}`, { signal })
-  if (!r.ok) throw await toApiError(r)
-  return r.json() as Promise<T>
+  return readJson<T>(r)
 }
 
 async function getAbsolute<T>(url: string, signal?: AbortSignal): Promise<T> {
   const r = await fetch(url, { cache: 'no-store', signal })
-  if (!r.ok) throw await toApiError(r)
-  return r.json() as Promise<T>
+  return readJson<T>(r)
+}
+
+async function readJson<T>(response: Response): Promise<T> {
+  if (!response.ok) throw await toApiError(response)
+  // A website host without an /api proxy answers with the page itself and status 200.
+  if (!response.headers.get('content-type')?.includes('json'))
+    throw new ApiError(404, 'The API address answered with a web page instead of data. Check that /api is routed to the NeoOnEdge backend.')
+  return response.json() as Promise<T>
 }
 
 async function toApiError(response: Response): Promise<ApiError> {
   const text = await response.text().catch(() => '')
   let payload: unknown
-  let message = text || `HTTP ${response.status}`
+  let message = `The server answered with an error (HTTP ${response.status}).`
 
   if (text) {
     try {
@@ -196,7 +198,7 @@ async function toApiError(response: Response): Promise<ApiError> {
         message = String((payload as { message: unknown }).message)
       }
     } catch {
-      message = text
+      if (text.length < 300 && !text.trimStart().startsWith('<')) message = text
     }
   }
 
@@ -209,11 +211,6 @@ function qs(params: Record<string, string | number | boolean | undefined>): stri
     if (value !== undefined && value !== '') search.set(key, String(value))
   }
   return search.toString()
-}
-
-function formatRawTokenAmount(rawAmount: number, precision = 8) {
-  const safePrecision = Math.max(0, Math.min(18, precision))
-  return (rawAmount / 10 ** safePrecision).toFixed(safePrecision)
 }
 
 export const api = {
@@ -239,43 +236,29 @@ export const api = {
     get<Market>(`/markets/${src}/${encodeURIComponent(pairId)}/stats`),
 
   portfolio: (account: string, limit = 100, before?: number) =>
-    get<PortfolioTrade[]>(`/portfolio/${account}?limit=${limit}${before ? `&before=${before}` : ''}`),
+    get<PortfolioTrade[]>(`/portfolio/${encodeURIComponent(account)}?limit=${limit}${before ? `&before=${before}` : ''}`),
 
   limitOrders: (account: string, limit = 100) =>
-    get<LimitOrder[]>(`/portfolio/${account}/limit-orders?limit=${limit}`),
+    get<LimitOrder[]>(`/portfolio/${encodeURIComponent(account)}/limit-orders?limit=${limit}`),
 
   balances: (account: string, tokens: string[]) =>
     get<TokenBalance[]>(`/balances/${encodeURIComponent(account)}?${qs({ tokens: tokens.join(',') })}`),
 
   route: (request: RouteRequest, signal?: AbortSignal) =>
-    get<SwapRoute>(`/route?${qs({
-      input: request.input,
-      output: request.output,
-      amount: request.amount,
-      receiver: request.receiver,
-      inputPrecision: request.inputPrecision,
-      outputPrecision: request.outputPrecision,
-      slippage: request.slippage ?? 1,
-      maxHops: request.maxHops ?? 3,
-      fresh: request.fresh ? true : undefined,
-    })}`, signal),
+    get<SwapRoute>(`/route?${qs({ ...request, amount: request.amount.toString() })}`, signal),
 
-  alcorRoute: async (request: RouteRequest, signal?: AbortSignal) => {
-    const receiver = request.receiver ?? ''
-    const route = await getAbsolute<AlcorRoute>(`${ALCOR_BASE}/api/v2/swapRouter/getRoute?${qs({
+  alcorRoute: (request: RouteRequest, signal?: AbortSignal) =>
+    getAbsolute<AlcorRoute>(`${ALCOR_BASE}/api/v2/swapRouter/getRoute?${qs({
       trade_type: 'EXACT_INPUT',
       input: request.input,
       output: request.output,
-      amount: formatRawTokenAmount(request.amount, request.inputPrecision ?? 8),
-      slippage: request.slippage ?? 1,
+      amount: formatUnits(request.amount, request.inputPrecision),
+      slippage: request.slippage,
       v2: true,
       includePoolDetails: true,
-      receiver,
-      maxHops: request.maxHops ?? 3,
-    })}`, signal)
-
-    return { ...route, receiver }
-  },
+      receiver: request.receiver,
+      maxHops: request.maxHops,
+    })}`, signal),
 
   sessionToken: () =>
     fetch(`${BASE}/socket-session-token`, { method: 'POST' }).then(async r => {

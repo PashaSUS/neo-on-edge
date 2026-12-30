@@ -19,8 +19,8 @@ export function QuoteCard({ title, value, detail, fee, winner, selected, loading
       onClick={onSelect}
       className={cn(
         'grid gap-2 rounded-lg border border-zinc-800 bg-zinc-900/70 p-4 text-left transition hover:border-teal-500/70 hover:bg-zinc-900 focus:border-teal-400 focus:outline-none focus:ring-2 focus:ring-teal-500/20',
-        winner && 'border-teal-400/60 bg-teal-500/10',
-        selected && 'border-cyan-300/70 bg-cyan-500/10 shadow-[0_0_0_1px_rgba(103,232,249,0.16)]',
+        winner && !selected && 'border-teal-400/60! bg-teal-500/10!',
+        selected && 'border-cyan-300/70! bg-cyan-500/10! shadow-[0_0_0_1px_rgba(103,232,249,0.16)]',
       )}
     >
       <span className="flex items-center justify-between gap-2">

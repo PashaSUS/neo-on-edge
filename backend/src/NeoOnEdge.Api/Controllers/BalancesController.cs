@@ -31,9 +31,7 @@ public sealed class BalancesController(IHttpClientFactory httpFactory) : Control
             return BadRequest("tokens must include at least one Alcor-style token id");
 
         using var http = httpFactory.CreateClient("wax-rpc");
-        var balances = new List<TokenBalanceResult>();
-
-        foreach (var token in requested)
+        var balances = await Task.WhenAll(requested.Select(async token =>
         {
             try
             {
@@ -45,25 +43,25 @@ public sealed class BalancesController(IHttpClientFactory httpFactory) : Control
                 response.EnsureSuccessStatusCode();
                 var assets = await response.Content.ReadFromJsonAsync<string[]>(cancellationToken: ct) ?? [];
                 var asset = assets.FirstOrDefault() ?? $"0 {token.Symbol}";
-                balances.Add(new TokenBalanceResult(
+                return new TokenBalanceResult(
                     token.Id,
                     token.Contract,
                     token.Symbol,
                     ParseAssetAmount(asset),
                     asset,
-                    null));
+                    null);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                balances.Add(new TokenBalanceResult(
+                return new TokenBalanceResult(
                     token.Id,
                     token.Contract,
                     token.Symbol,
                     0,
                     $"0 {token.Symbol}",
-                    ex.Message));
+                    ex.Message);
             }
-        }
+        }));
 
         return Ok(balances);
     }

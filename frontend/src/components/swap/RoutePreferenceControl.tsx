@@ -5,8 +5,8 @@ export type RoutePreference = 'best' | 'alcor' | 'neo' | 'split'
 const options: Array<{ value: RoutePreference; label: string; standby: string }> = [
   { value: 'best', label: 'Best price', standby: 'Auto' },
   { value: 'alcor', label: 'Alcor', standby: 'Router' },
-  { value: 'neo', label: 'NeoOnEdge', standby: 'Support' },
-  { value: 'split', label: 'Neo split', standby: 'Multi' },
+  { value: 'neo', label: 'NeoOnEdge', standby: 'All exchanges' },
+  { value: 'split', label: 'Split route', standby: 'Multi' },
 ]
 
 export function RoutePreferenceControl({ value, onChange, hasAmount, loading, alcorAvailable, neoAvailable, splitAvailable }: {
@@ -48,13 +48,13 @@ export function RoutePreferenceControl({ value, onChange, hasAmount, loading, al
             aria-checked={selected}
             className={cn(
               'rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-left transition hover:border-teal-500 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/20',
-              selected && 'border-cyan-300/70 bg-cyan-500/10 text-cyan-50',
+              selected && 'border-cyan-300/70! bg-cyan-500/10! text-cyan-50!',
               unavailable && !selected && 'text-zinc-500',
             )}
             onClick={() => onChange(option.value)}
           >
             <span className="block text-sm font-bold text-zinc-50">{option.label}</span>
-            <span className={cn('mt-0.5 block text-xs text-zinc-500', selected && 'text-cyan-200/80', unavailable && 'text-amber-300/70')}>
+            <span className={cn('mt-0.5 block text-xs text-zinc-500', selected && 'text-cyan-200/80!', unavailable && 'text-amber-300/70!')}>
               {status(option.value)}
             </span>
           </button>

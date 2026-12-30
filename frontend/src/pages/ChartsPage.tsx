@@ -1,5 +1,6 @@
 import { useParams, useSearchParams } from 'react-router-dom'
 import { KlineChartPanel } from '../components/charts'
+import { sourceLabel } from '../lib/routes'
 import { Card, CardContent, PageHeader } from '../components/ui'
 
 export default function ChartsPage() {
@@ -12,7 +13,7 @@ export default function ChartsPage() {
     <div className="grid gap-5">
       <PageHeader
         eyebrow="Candlestick chart"
-        title={`${src.toUpperCase()} - Pair ${id}`}
+        title={`${sourceLabel(src)} - Pair ${id}`}
         description={tokenA && tokenB ? `${tokenA} / ${tokenB}` : 'NeoOnEdge candles with live SignalR updates.'}
       />
 

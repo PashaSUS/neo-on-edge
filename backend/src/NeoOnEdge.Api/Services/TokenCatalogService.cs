@@ -2,6 +2,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using NeoOnEdge.Api.Services.Routing;
 using NeoOnEdge.Core.Configuration;
 using NeoOnEdge.Core.Data;
 using StackExchange.Redis;
@@ -35,6 +36,7 @@ public sealed class TokenCatalogService(
     IHttpClientFactory httpFactory,
     IOptions<AppSettings> cfg,
     IConnectionMultiplexer redis,
+    ChainPoolSource pools,
     ILogger<TokenCatalogService> log)
 {
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(10);
@@ -58,6 +60,20 @@ public sealed class TokenCatalogService(
 
         foreach (var token in await GetIndexedTokensAsync(db, ct))
             tokens.TryAdd(token.Id, token);
+
+        // The pools carry the real precision, and list tokens that the other sources miss or cannot deliver.
+        var onChain = pools.Graph.Tokens;
+        foreach (var token in onChain.Values)
+        {
+            tokens[token.Id] = tokens.TryGetValue(token.Id, out var known)
+                ? known with { Precision = token.Precision, Contract = token.Contract }
+                : new TokenCatalogItem(token.Id, token.Contract, token.Symbol, token.Precision, "chain", PopularityScore: Math.Min(40, pools.Graph.From(token.Id).Count));
+        }
+
+        // Without a pool the precision of an indexed token is only a guess, and a wrong one makes transfers fail.
+        if (onChain.Count > 0)
+            foreach (var id in tokens.Values.Where(t => t.Source == "indexed" && !onChain.ContainsKey(t.Id)).Select(t => t.Id).ToArray())
+                tokens.Remove(id);
 
         return tokens.Values
             .Where(t => !string.IsNullOrWhiteSpace(t.Contract) && !string.IsNullOrWhiteSpace(t.Symbol))
@@ -186,7 +202,7 @@ public sealed class TokenCatalogService(
     private static TokenCatalogItem[] WellKnownTokens() =>
     [
         new("wax-eosio.token", "eosio.token", "WAX", 8, "default", PopularityScore: 10_000, IsTrusted: true),
-        new("usdt-usdt.alcor", "usdt.alcor", "USDT", 6, "default", PopularityScore: 9_500, IsTrusted: true),
+        new("usdt-usdt.alcor", "usdt.alcor", "USDT", 4, "default", PopularityScore: 9_500, IsTrusted: true),
         new("fgl-fgltokenmgmt", "fgltokenmgmt", "FGL", 4, "default", PopularityScore: 8_500, IsTrusted: true),
     ];
 

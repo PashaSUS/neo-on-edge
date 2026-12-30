@@ -3,9 +3,13 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Options;
+using NeoOnEdge.Api.Services.Routing;
 using NeoOnEdge.Core.Configuration;
 
 namespace NeoOnEdge.Api.Services;
+
+/// <summary>The chain refused the trade before anything was transferred.</summary>
+public sealed class ArbitrageRejectedException(string message) : Exception(message);
 
 public sealed class ArbitrageExecutionService(
     IHttpClientFactory httpFactory,
@@ -21,7 +25,7 @@ public sealed class ArbitrageExecutionService(
         !string.IsNullOrWhiteSpace(settings.Value.ArbitrageAccount) &&
         !string.IsNullOrWhiteSpace(settings.Value.ArbitrageExecutorSecret);
 
-    public async Task<decimal> GetBalanceAsync(TokenCatalogItem token, CancellationToken ct)
+    public async Task<decimal> GetBalanceAsync(ChainToken token, CancellationToken ct)
     {
         using var http = httpFactory.CreateClient("wax-rpc");
         using var response = await http.PostAsJsonAsync(
@@ -41,7 +45,7 @@ public sealed class ArbitrageExecutionService(
                 "WAX RPC balance request failed: endpoint={Endpoint}, account={Account}, token={TokenId}, HTTP {StatusCode}, body={Body}",
                 settings.Value.WaxRpcEndpoint,
                 settings.Value.ArbitrageAccount,
-                $"{token.Symbol.ToLowerInvariant()}-{token.Contract}",
+                token.Id,
                 (int)response.StatusCode,
                 Truncate(body));
             throw new InvalidOperationException(
@@ -59,7 +63,7 @@ public sealed class ArbitrageExecutionService(
     }
 
     public async Task<string> TransferAsync(
-        TokenCatalogItem token,
+        ChainToken token,
         long rawAmount,
         string to,
         string memo,
@@ -76,7 +80,7 @@ public sealed class ArbitrageExecutionService(
         {
             tokenContract = token.Contract,
             to,
-            quantity = $"{FormatRawAmount(rawAmount, token.Precision)} {token.Symbol}",
+            quantity = token.FormatAsset(rawAmount),
             memo
         });
 
@@ -84,14 +88,17 @@ public sealed class ArbitrageExecutionService(
         using var response = await http.SendAsync(request, ct);
         var body = await response.Content.ReadAsStringAsync(ct);
         var result = TryReadTransferResponse(body);
+        if (response.StatusCode == System.Net.HttpStatusCode.UnprocessableEntity)
+            throw new ArbitrageRejectedException(FormatExecutorError(result) ?? "The chain rejected the transfer.");
+
         if (!response.IsSuccessStatusCode || string.IsNullOrWhiteSpace(result?.TransactionId))
         {
             log.LogError(
                 "Arbitrage executor rejected transfer: endpoint={Endpoint}, token={TokenId}, recipient={Recipient}, quantity={Quantity}, HTTP {StatusCode}, error={Error}, body={Body}",
                 settings.Value.ArbitrageExecutorUrl,
-                $"{token.Symbol.ToLowerInvariant()}-{token.Contract}",
+                token.Id,
                 to,
-                $"{FormatRawAmount(rawAmount, token.Precision)} {token.Symbol}",
+                token.FormatAsset(rawAmount),
                 (int)response.StatusCode,
                 FormatExecutorError(result),
                 Truncate(body));
@@ -178,21 +185,6 @@ public sealed class ArbitrageExecutionService(
         if (!preflight.Ready)
             throw new InvalidOperationException(
                 $"Arbitrage executor preflight failed at {preflight.Stage}: {preflight.Error ?? "unknown error"}");
-    }
-
-    private static string FormatRawAmount(long rawAmount, int precision)
-    {
-        precision = Math.Clamp(precision, 0, 18);
-        var scale = Pow10(precision);
-        return (rawAmount / scale).ToString($"F{precision}", CultureInfo.InvariantCulture);
-    }
-
-    private static decimal Pow10(int precision)
-    {
-        decimal value = 1m;
-        for (int i = 0; i < precision; i++)
-            value *= 10m;
-        return value;
     }
 
     private static TransferResponse? TryReadTransferResponse(string body)

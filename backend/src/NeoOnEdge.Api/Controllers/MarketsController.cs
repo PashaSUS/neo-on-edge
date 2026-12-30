@@ -1,115 +1,47 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
+using NeoOnEdge.Api.Services.Routing;
 using NeoOnEdge.Core.Data;
+using NeoOnEdge.Core.Services;
 using StackExchange.Redis;
 
 namespace NeoOnEdge.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-public sealed class MarketsController : ControllerBase
+public sealed class MarketsController(AppDbContext db, IConnectionMultiplexer redis, ChainPoolSource pools) : ControllerBase
 {
-    private readonly AppDbContext _db;
-    private readonly IDatabase _cache;
-
-    public MarketsController(AppDbContext db, IConnectionMultiplexer redis)
-    {
-        _db    = db;
-        _cache = redis.GetDatabase();
-    }
-
-    /// GET /api/markets — list all pairs with 24h stats
+    /// GET /api/markets — every pair traded in the last 24 hours, one row per pair
     [HttpGet]
-    public async Task<IActionResult> GetMarkets([FromQuery] string? src = null)
+    public async Task<IActionResult> GetMarkets([FromQuery] string? src = null, CancellationToken ct = default)
     {
-        long since = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
-
-        var ammQuery = _db.SwapOrders.AsNoTracking()
-            .Where(x => x.UpdatedAtTime >= since);
-        var v3Query = _db.SwapV3Orders.AsNoTracking()
-            .Where(x => x.UpdatedAtTime >= since);
-
-        if (!string.IsNullOrWhiteSpace(src))
-        {
-            ammQuery = ammQuery.Where(x => x.Src == src);
-            v3Query  = v3Query.Where(x => x.Src == src);
-        }
-
-        var amm = await ammQuery
-            .GroupBy(x => new { x.Src, x.PairId, x.CodeIn, x.CodeOut })
-            .Select(g => new MarketSummary(
-                g.Key.Src,
-                g.Key.PairId,
-                g.Key.CodeIn,
-                g.Key.CodeOut,
-                g.Sum(x => x.AmountIn),
-                g.Sum(x => x.AmountOut),
-                g.Count(),
-                g.Max(x => x.UpdatedAtTime)))
-            .ToListAsync();
-
-        var v3 = await v3Query
-            .GroupBy(x => new { x.Src, x.PairId, x.CodeIn, x.CodeOut })
-            .Select(g => new MarketSummary(
-                g.Key.Src,
-                g.Key.PairId,
-                g.Key.CodeIn,
-                g.Key.CodeOut,
-                g.Sum(x => x.AmountIn),
-                g.Sum(x => x.AmountOut),
-                g.Count(),
-                g.Max(x => x.UpdatedAtTime)))
-            .ToListAsync();
-
-        return Ok(amm.Concat(v3).OrderByDescending(x => x.VolumeA));
+        var markets = await db.GetMarketSummariesAsync(Since(), string.IsNullOrWhiteSpace(src) ? null : src, null, ct);
+        return Ok(markets
+            .OrderByDescending(x => x.TradeCount).ThenByDescending(x => x.LastTrade)
+            .Select(x => new
+            {
+                x.Src, x.PairId, x.TokenA, x.TokenB, x.VolumeA, x.VolumeB, x.TradeCount, x.LastTrade,
+                TokenAId = TokenId(x, x.TokenA), TokenBId = TokenId(x, x.TokenB)
+            }));
     }
 
     /// GET /api/markets/{src}/{pairId}/stats
     [HttpGet("{src}/{pairId}/stats")]
-    public async Task<IActionResult> GetStats(string src, string pairId)
+    public async Task<IActionResult> GetStats(string src, string pairId, CancellationToken ct = default)
     {
-        var cached = await _cache.StringGetAsync($"stats:{src}:{pairId}");
+        var cached = await redis.GetDatabase().StringGetAsync($"stats:v2:{src}:{pairId}");
         if (cached.HasValue)
-            return Content(cached.ToString(), "application/json");
+            return Ok(JsonSerializer.Deserialize<MarketSummary>(cached.ToString(), JsonSerializerOptions.Web));
 
-        long since = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
-
-        object? row;
-        if (src == "ad")
-        {
-            if (!long.TryParse(pairId, out var marketId))
-                return BadRequest("Alcor order-book pairId must be a numeric market id");
-
-            row = await _db.MarketMatches.AsNoTracking()
-                .Where(x => x.Src == src && x.MarketId == marketId && x.UpdatedAtTime >= since)
-                .OrderByDescending(x => x.UpdatedAtTime)
-                .FirstOrDefaultAsync();
-        }
-        else if (src == "a2")
-        {
-            row = await _db.SwapV3Orders.AsNoTracking()
-                .Where(x => x.Src == src && x.PairId == pairId && x.UpdatedAtTime >= since)
-                .OrderByDescending(x => x.UpdatedAtTime)
-                .FirstOrDefaultAsync();
-        }
-        else
-        {
-            row = await _db.SwapOrders.AsNoTracking()
-                .Where(x => x.Src == src && x.PairId == pairId && x.UpdatedAtTime >= since)
-                .OrderByDescending(x => x.UpdatedAtTime)
-                .FirstOrDefaultAsync();
-        }
-
-        return row is null ? NotFound() : Ok(row);
+        var market = (await db.GetMarketSummariesAsync(Since(), src, pairId, ct)).MaxBy(x => x.TradeCount);
+        return market is null ? NotFound(new { message = "No trades in the last 24 hours." }) : Ok(market);
     }
 
-    private sealed record MarketSummary(
-        string Src,
-        string PairId,
-        string TokenA,
-        string TokenB,
-        decimal VolumeA,
-        decimal VolumeB,
-        int TradeCount,
-        long LastTrade);
+    /// <summary>Trades carry only symbols, which many contracts share; the pool itself knows the contract.</summary>
+    private string? TokenId(MarketSummary market, string symbol)
+        => pools.Graph.Slots.TryGetValue($"{market.Src}:{market.PairId}", out var slot)
+            ? new[] { slot.Current.TokenA, slot.Current.TokenB }.FirstOrDefault(token => token.Symbol == symbol)?.Id
+            : null;
+
+    private static long Since() => DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds();
 }

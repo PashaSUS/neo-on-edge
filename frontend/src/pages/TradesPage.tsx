@@ -1,17 +1,28 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api, Trade } from '../api/neoEdgeApi'
 import { EmptyState, ErrorPanel, LoadingPanel } from '../components/QueryState'
 import { Button, Card, CardContent, PageHeader, Table, Td, Th } from '../components/ui'
+import { formatAmount } from '../lib/amounts'
+import { sourceLabel } from '../lib/routes'
 import { useSignalR } from '../hooks/useSignalR'
 
 function fmtTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString()
+  return new Date(ms).toLocaleString()
+}
+
+function tradeKey(t: Trade): string {
+  return [t.trxId, t.codeIn, Number(t.amountIn), Number(t.amountOut)].join('-')
 }
 
 export default function TradesPage() {
   const { src = 'd', id = '1' } = useParams<{ src: string; id: string }>()
+  // The key gives every pair its own live list.
+  return <PairTrades key={`${src}:${id}`} src={src} id={id} />
+}
+
+function PairTrades({ src, id }: { src: string; id: string }) {
   const [live, setLive] = useState<Trade[]>([])
 
   const { data, isLoading, isError, error, isFetching, refetch } = useQuery<Trade[]>({
@@ -22,16 +33,22 @@ export default function TradesPage() {
 
   useSignalR(
     'SubscribeTrades', 'UnsubscribeTrades', 'trade', [src, id],
-    (t: Trade) => setLive(prev => [t, ...prev].slice(0, 100))
+    (t: Trade) => {
+      if (t.src === src && t.pairId === id) setLive(prev => [t, ...prev].slice(0, 100))
+    },
   )
 
-  const rows = [...live, ...(data ?? [])].slice(0, 100)
+  const rows = useMemo(() => {
+    const unique = new Map<string, Trade>()
+    for (const trade of [...live, ...(data ?? [])]) unique.set(tradeKey(trade), trade)
+    return [...unique.values()].sort((a, b) => b.updatedAtTime - a.updatedAtTime).slice(0, 100)
+  }, [data, live])
 
   return (
     <div className="grid gap-5">
       <PageHeader
         eyebrow="Tape"
-        title={`${src.toUpperCase()} - Pair ${id} trades`}
+        title={`${sourceLabel(src)} - Pair ${id} trades`}
         description={`${live.length} live updates in this session.`}
         action={<Button variant="secondary" type="button" onClick={() => refetch()} disabled={isFetching}>{isFetching ? 'Refreshing...' : 'Refresh'}</Button>}
       />
@@ -54,12 +71,12 @@ export default function TradesPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((t, i) => (
-                    <tr key={`${t.trxId}-${i}`} className="hover:bg-zinc-900/70">
+                  {rows.map(t => (
+                    <tr key={tradeKey(t)} className="hover:bg-zinc-900/70">
                       <Td><small className="text-zinc-500">{fmtTime(t.updatedAtTime)}</small></Td>
                       <Td><code className="text-xs text-zinc-300">{t.maker}</code></Td>
-                      <Td>{Number(t.amountIn).toFixed(4)} {t.codeIn}</Td>
-                      <Td className="text-emerald-300">{Number(t.amountOut).toFixed(4)} {t.codeOut}</Td>
+                      <Td>{formatAmount(Number(t.amountIn))} {t.codeIn}</Td>
+                      <Td className="text-emerald-300">{formatAmount(Number(t.amountOut))} {t.codeOut}</Td>
                       <Td>
                         <a className="font-bold text-cyan-300 hover:text-cyan-200" href={`https://waxblock.io/transaction/${t.trxId}`} target="_blank" rel="noreferrer">
                           {t.trxId.slice(0, 8)}...

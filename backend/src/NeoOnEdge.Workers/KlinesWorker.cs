@@ -5,6 +5,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.EntityFrameworkCore;
 using NeoOnEdge.Core.Data;
 using NeoOnEdge.Core.Models;
+using NeoOnEdge.Core.Services;
+using System.Text.Json;
 using StackExchange.Redis;
 
 namespace NeoOnEdge.Workers;
@@ -122,7 +124,13 @@ public sealed class KlinesWorker : BackgroundService
             .Distinct()
             .ToListAsync(ct);
 
-        var pairs = swapPairs.Concat(v3Pairs).Distinct().ToList();
+        var orderBookPairs = (await db.MarketMatches.AsNoTracking()
+            .Where(x => x.UpdatedAtTime >= windowStart)
+            .Select(x => new { x.Src, x.MarketId })
+            .Distinct()
+            .ToListAsync(ct)).Select(x => new PairKey(x.Src, x.MarketId.ToString()));
+
+        var pairs = swapPairs.Concat(v3Pairs).Concat(orderBookPairs).Distinct().ToList();
 
         foreach (var pair in pairs)
         {
@@ -182,25 +190,27 @@ public sealed class KlinesWorker : BackgroundService
             ? DateTimeOffset.UtcNow.AddDays(-8)
             : DateTimeOffset.UtcNow.AddDays(-30)).ToUnixTimeMilliseconds();
 
-        var trades = src == "a2"
-            ? await db.SwapV3Orders.AsNoTracking()
+        var rows = src switch
+        {
+            "a2" => await db.SwapV3Orders.AsNoTracking()
                 .Where(x => x.Src == src && x.PairId == pairId && x.UpdatedAtTime >= windowStart)
-                .Select(x => new TradePoint(
-                    x.UpdatedAtTime,
-                    x.GlobalSequence,
-                    x.Maker,
-                    x.AmountIn,
-                    x.AmountOut))
+                .Select(x => new RawTrade(x.UpdatedAtTime, x.GlobalSequence, x.Maker, x.CodeIn, x.CodeOut, x.AmountIn, x.AmountOut))
+                .ToListAsync(ct),
+            "ad" when long.TryParse(pairId, out var marketId) => await db.MarketMatches.AsNoTracking()
+                .Where(x => x.Src == src && x.MarketId == marketId && x.UpdatedAtTime >= windowStart)
+                .Select(x => new RawTrade(x.UpdatedAtTime, x.GlobalSequence, x.Asker, x.CodeAsk, x.CodeBid, x.AmountAsk, x.AmountBid))
+                .ToListAsync(ct),
+            _ => await db.SwapOrders.AsNoTracking()
+                .Where(x => x.Src == src && x.PairId == pairId && x.UpdatedAtTime >= windowStart)
+                .Select(x => new RawTrade(x.UpdatedAtTime, x.GlobalSequence, x.Maker, x.CodeIn, x.CodeOut, x.AmountIn, x.AmountOut))
                 .ToListAsync(ct)
-            : await db.SwapOrders.AsNoTracking()
-                .Where(x => x.Src == src && x.PairId == pairId && x.UpdatedAtTime >= windowStart)
-                .Select(x => new TradePoint(
-                    x.UpdatedAtTime,
-                    x.GlobalSequence,
-                    x.Maker,
-                    x.AmountIn,
-                    x.AmountOut))
-                .ToListAsync(ct);
+        };
+        var trades = rows
+            .Where(x => x.AmountIn > 0 && x.AmountOut > 0)
+            .Select(x => PairOrientation.IsForward(x.CodeIn, x.CodeOut)
+                ? new TradePoint(x.UpdatedAtTime, x.GlobalSequence, x.Maker, x.AmountIn, x.AmountOut)
+                : new TradePoint(x.UpdatedAtTime, x.GlobalSequence, x.Maker, x.AmountOut, x.AmountIn))
+            .ToList();
 
         if (trades.Count == 0)
             return;
@@ -237,8 +247,8 @@ public sealed class KlinesWorker : BackgroundService
                         High = prices.Max(),
                         Low = prices.Min(),
                         Close = prices.Last(),
-                        VolumeA = ordered.Sum(x => x.AmountIn),
-                        VolumeB = ordered.Sum(x => x.AmountOut),
+                        VolumeA = ordered.Sum(x => x.BaseAmount),
+                        VolumeB = ordered.Sum(x => x.QuoteAmount),
                         TradeCount = ordered.Count,
                         UniqueAccounts = ordered.Select(x => x.Maker).Distinct().Count()
                     };
@@ -265,11 +275,16 @@ public sealed class KlinesWorker : BackgroundService
             }
 
             await db.SaveChangesAsync(ct);
+
+            if (incremental && bars.MaxBy(x => x.BucketTs) is { } latest)
+                _sub.Publish(
+                    RedisChannel.Literal($"kline_update:{src}:{pairId}:{dur}"),
+                    JsonSerializer.Serialize(latest, JsonSerializerOptions.Web));
         }
     }
 
     private static decimal Price(TradePoint trade)
-        => trade.AmountIn > 0 ? trade.AmountOut / trade.AmountIn : 0;
+        => trade.QuoteAmount / trade.BaseAmount;
 
     private sealed record PairKey(string Src, string PairId);
 
@@ -277,6 +292,15 @@ public sealed class KlinesWorker : BackgroundService
         long UpdatedAtTime,
         long GlobalSequence,
         string Maker,
+        decimal BaseAmount,
+        decimal QuoteAmount);
+
+    private sealed record RawTrade(
+        long UpdatedAtTime,
+        long GlobalSequence,
+        string Maker,
+        string CodeIn,
+        string CodeOut,
         decimal AmountIn,
         decimal AmountOut);
 }

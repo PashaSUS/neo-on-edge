@@ -26,26 +26,35 @@ ARBITRAGE_MAX_EXECUTION_WAX=1
 
 `deploy.bat` prompts for these values and hides private-key input. Start with a small execution cap.
 
-If your RPC provider is inconsistent, the executor can use a dedicated comma-separated fallback list via `WAX_RPC_ENDPOINTS`. This affects only the isolated signer container; the main API still uses `WAX_RPC_ENDPOINT`.
+The scanner and the signer both start with `WAX_RPC_ENDPOINT` and fall back to the comma-separated `WAX_RPC_ENDPOINTS`.
 
 ## Execution Sequence
 
-1. Select an alert-safe opportunity below the execution cap.
-2. Acquire a per-token Redis cooldown lock.
-3. Record the intermediate-token balance.
-4. Sign and broadcast the buy transfer.
-5. Wait for the actual balance increase.
-6. Obtain a fresh sell quote for the received amount.
-7. Sign and broadcast the unwind transfer.
+A round trip is one transfer of WAX to `swap.neo`, whose memo describes the whole WAX -> ... -> WAX cycle.
 
-Split quotes are never automatically executed.
+1. Search the live on-chain pools for cycles that return more WAX than they cost, after the `swap.neo` fee.
+2. Tune the input size, up to `ARBITRAGE_MAX_EXECUTION_WAX`.
+3. Run the exact transaction on a node with `compute_transaction`. Nothing is signed or broadcast, and only cycles whose simulated payout is still profitable go on.
+4. Acquire a Redis cooldown lock.
+5. The signer runs the transaction once more, signs it and broadcasts it.
 
-The scanner compares executable direct Alcor quotes with NeoOnEdge and split candidates. `GET /api/arbitrage/status` reports the number of comparable quotes, how often NeoOnEdge produced more output, and the best observed improvement from the latest scan. These measurements demonstrate quote improvement; they do not guarantee final execution output.
+The memo carries a minimum return above the input. If the price moves before the transaction lands, the contract refuses it and the whole transaction is undone, so the account never ends up holding an intermediate token.
 
-Before submitting a trade, the API runs the executor preflight. A failed preflight leaves quote scanning active but skips automatic execution. The status response includes the latest preflight stage and error. Transfer failures identify one of `get_info`, `serialize_and_sign`, or `push_transaction`; chain rejection text and the selected RPC endpoint are retained in backend logs.
+`GET /api/arbitrage/status` shows the result of the latest scan, including candidates the chain rejected in simulation.
+
+## Executor responses
+
+| Status | Meaning |
+| --- | --- |
+| 200 | The transaction was accepted, or had already been accepted. |
+| 422 | The chain refused it, usually because the profit is gone. No funds moved. |
+| 503 | No RPC endpoint answered. |
+| 500 | Building or signing the transaction failed: check the key and permission. |
 
 ## Risk
 
-The two legs are separate blockchain transactions. Price movement, RPC delay, resource exhaustion, token behavior, or router failure can leave the account holding the intermediate token. The scanner attempts a fresh unwind route, but it cannot guarantee profit or atomicity.
+A transaction is applied entirely or not at all, but it still uses the account's CPU and NET. Most price gaps are closed by other bots within seconds, so expect many scans without a trade.
+
+`NEO_ROUTE_FEE_BPS` must equal the fee stored in the `swap.neo` contract (50 at the time of writing). Too low a value makes the scanner chase cycles that the chain then refuses.
 
 The executor has no public Docker port and accepts only transfers to the configured `swap.neo` account and `swap.alcor`.

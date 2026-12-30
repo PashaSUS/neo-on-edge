@@ -20,8 +20,8 @@ export function ToastViewport() {
           key={toast.id}
           className={cn(
             'grid grid-cols-[auto_1fr_auto] items-start gap-3 rounded-lg border border-zinc-800 bg-zinc-950/95 p-4 shadow-2xl',
-            toast.type === 'error' && 'border-red-500/45',
-            toast.type === 'success' && 'border-teal-500/45',
+            toast.type === 'error' && 'border-red-500/45!',
+            toast.type === 'success' && 'border-teal-500/45!',
           )}
           role={toast.type === 'error' ? 'alert' : 'status'}
         >

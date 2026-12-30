@@ -16,9 +16,9 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM node:22-alpine AS runtime
-WORKDIR /app
-RUN npm install --global serve@14.2.4
-COPY --from=build /frontend/dist ./dist
+FROM nginx:1.28-alpine AS runtime
+# The site and the API share one address: /api and /hub are passed on to the backend container.
+ENV API_UPSTREAM=http://backend:5000
+COPY frontend/nginx.conf.template /etc/nginx/templates/default.conf.template
+COPY --from=build /frontend/dist /usr/share/nginx/html
 EXPOSE 3000
-CMD ["serve", "-s", "dist", "-l", "tcp://0.0.0.0:3000"]

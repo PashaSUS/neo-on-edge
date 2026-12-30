@@ -3,6 +3,8 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import { api, LimitOrder, PortfolioTrade } from '../api/neoEdgeApi'
 import { EmptyState, ErrorPanel, LoadingPanel } from '../components/QueryState'
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, PageHeader, Table, Td, Th } from '../components/ui'
+import { useDebouncedValue } from '../hooks/useDebouncedValue'
+import { formatAmount } from '../lib/amounts'
 import { useWallet } from '../lib/walletContext'
 import { pushToast } from '../lib/toastStore'
 
@@ -10,7 +12,9 @@ export default function PortfolioPage() {
   const { actor, restoring, login, logout } = useWallet()
   const [search, setSearch] = useState('')
 
-  const effectiveAccount = search || actor
+  const typedAccount = useDebouncedValue(search.trim().toLowerCase(), 500)
+  const typedIsValid = /^[a-z1-5.]{1,12}[a-j1-5]?$/.test(typedAccount)
+  const effectiveAccount = search.trim() ? (typedIsValid ? typedAccount : '') : actor
 
   const swapsQuery = useQuery<PortfolioTrade[]>({
     queryKey: ['portfolio-swaps', effectiveAccount],
@@ -62,7 +66,7 @@ export default function PortfolioPage() {
       <Card>
         <CardContent className="flex items-center justify-between gap-3 pt-5 max-sm:flex-col max-sm:items-stretch">
           <Input className="max-w-sm max-sm:max-w-none" placeholder="Search by WAX account" value={search} onChange={e => setSearch(e.target.value)} />
-          <Badge variant={effectiveAccount ? 'success' : 'muted'}>{effectiveAccount || 'No account selected'}</Badge>
+          <Badge variant={effectiveAccount ? 'success' : 'muted'}>{effectiveAccount || (search.trim() && typedAccount && !typedIsValid ? 'Not a WAX account name' : 'No account selected')}</Badge>
         </CardContent>
       </Card>
 
@@ -99,8 +103,8 @@ export default function PortfolioPage() {
                         <tr key={`${t.trxId}-${i}`} className="hover:bg-zinc-900/70">
                           <Td><small className="text-zinc-500">{new Date(t.updatedAtTime).toLocaleString()}</small></Td>
                           <Td><Badge>{t.src}</Badge></Td>
-                          <Td>{Number(t.amountIn).toFixed(4)} {t.codeIn}</Td>
-                          <Td className="text-emerald-300">{Number(t.amountOut).toFixed(4)} {t.codeOut}</Td>
+                          <Td>{formatAmount(Number(t.amountIn))} {t.codeIn}</Td>
+                          <Td className="text-emerald-300">{formatAmount(Number(t.amountOut))} {t.codeOut}</Td>
                           <Td><a className="font-bold text-cyan-300 hover:text-cyan-200" href={`https://waxblock.io/transaction/${t.trxId}`} target="_blank" rel="noreferrer">{t.trxId.slice(0, 8)}...</a></Td>
                         </tr>
                       ))}
@@ -140,8 +144,8 @@ export default function PortfolioPage() {
                         <tr key={`${order.trxId}-${i}`} className="hover:bg-zinc-900/70">
                           <Td><Badge variant="muted">{order.type}</Badge></Td>
                           <Td>{order.marketId}</Td>
-                          <Td>{Number(order.amountAsk).toFixed(4)} {order.askCode}</Td>
-                          <Td className="text-emerald-300">{Number(order.amountBid).toFixed(4)} {order.bidCode}</Td>
+                          <Td>{formatAmount(Number(order.amountAsk))} {order.askCode}</Td>
+                          <Td className="text-emerald-300">{formatAmount(Number(order.amountBid))} {order.bidCode}</Td>
                           <Td><small className="text-zinc-500">{new Date(order.updatedAtTime).toLocaleString()}</small></Td>
                         </tr>
                       ))}
